@@ -15,6 +15,7 @@ from app.bot.handlers import create_router
 from app.bot.middlewares import UpdateDeduplicationMiddleware
 from app.bot.storage import AudioCache, CooldownTracker, UserSettingsStore
 from app.config import Config
+from app.services.keep_alive import SelfKeepAlive
 from app.services.tiktok import TikTokService
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,14 @@ def create_webhook_app(
     tiktok_service: TikTokService,
 ) -> web.Application:
     app = create_health_app(mode="webhook")
+    keep_alive: SelfKeepAlive | None = (
+        SelfKeepAlive(
+            f"{config.webhook_base_url}/health",
+            interval_seconds=config.keep_alive_interval_seconds,
+        )
+        if config.keep_alive_enabled and config.webhook_base_url
+        else None
+    )
 
     async def on_startup(bot: Bot) -> None:
         webhook_url = config.full_webhook_url
@@ -100,11 +109,15 @@ def create_webhook_app(
             drop_pending_updates=False,
         )
         await register_bot_commands(bot)
+        if keep_alive is not None:
+            keep_alive.start()
         logger.info("Bot started in webhook mode.")
 
     async def on_shutdown(bot: Bot) -> None:
         # Keep webhook registered across Render free-tier sleep/wake cycles
         logger.info("Shutting down bot cleanly (preserving Telegram webhook)...")
+        if keep_alive is not None:
+            await keep_alive.stop()
         await tiktok_service.close()
         await bot.session.close()
 

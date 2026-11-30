@@ -1,0 +1,34 @@
+name: Render Keep-Alive
+
+on:
+  schedule:
+    # Pings Render externally every 10 minutes so the free web service stays awake
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping Render /health endpoint
+        env:
+          TARGET_URL: ${{ vars.RENDER_URL || secrets.RENDER_URL || 'https://tiktok-video-downloader-bot.onrender.com' }}
+        run: |
+          BASE_URL="${TARGET_URL%/}"
+          if [[ "$BASE_URL" != */health ]]; then
+            HEALTH_URL="${BASE_URL}/health"
+          else
+            HEALTH_URL="$BASE_URL"
+          fi
+
+          echo "Pinging ${HEALTH_URL}..."
+          HTTP_CODE=$(curl -sS -o /tmp/health.out -w "%{http_code}" --max-time 60 --retry 1 --retry-delay 5 "$HEALTH_URL" || echo "000")
+          echo "HTTP status: ${HTTP_CODE}"
+          if [ -s /tmp/health.out ]; then
+            head -c 300 /tmp/health.out
+            echo ""
+          fi

@@ -4,6 +4,7 @@ import pytest
 from aiohttp.test_utils import TestServer
 
 from app.main import create_health_app
+from app.services.keep_alive import SelfKeepAlive
 from keep_alive import normalize_health_url, ping_once
 
 
@@ -31,3 +32,20 @@ async def test_ping_once_against_local_health_server(monkeypatch):
         ok, status, detail = await asyncio.to_thread(ping_once, url, 5.0)
         assert ok is True, detail
         assert status == 200
+
+
+@pytest.mark.asyncio
+async def test_self_keep_alive_pings_health_and_stops_cleanly():
+    app = create_health_app(mode="webhook")
+    async with TestServer(app) as server:
+        url = str(server.make_url("/health"))
+        keeper = SelfKeepAlive(url, interval_seconds=1.0, timeout_seconds=5.0)
+        try:
+            status = await keeper.ping_once()
+            assert status == 200
+
+            keeper.start()
+            assert keeper.is_running is True
+        finally:
+            await keeper.stop()
+            assert keeper.is_running is False

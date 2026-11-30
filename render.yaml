@@ -12,6 +12,10 @@ services:
         sync: false
       - key: BOT_MODE
         value: auto
+      - key: KEEP_ALIVE_ENABLED
+        value: "true"
+      - key: KEEP_ALIVE_INTERVAL_SECONDS
+        value: "600"
       - key: PYTHON_VERSION
         value: 3.11.11
       - key: LOG_LEVEL

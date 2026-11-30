@@ -29,6 +29,18 @@ def _parse_int(name: str, default: int, minimum: int = 1) -> int:
     return max(minimum, value)
 
 
+def _parse_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 @dataclass(frozen=True)
 class Config:
     bot_token: str
@@ -39,6 +51,8 @@ class Config:
     host: str
     port: int
     port_explicit: bool
+    keep_alive_enabled: bool
+    keep_alive_interval_seconds: int
     user_cooldown_seconds: float
     max_concurrent_downloads: int
     max_links_per_message: int
@@ -106,6 +120,10 @@ class Config:
             host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=port,
             port_explicit=port_explicit,
+            keep_alive_enabled=_parse_bool("KEEP_ALIVE_ENABLED", True),
+            keep_alive_interval_seconds=_parse_int(
+                "KEEP_ALIVE_INTERVAL_SECONDS", 600, minimum=60
+            ),
             user_cooldown_seconds=_parse_float("USER_COOLDOWN_SECONDS", 3.0, 0.0),
             max_concurrent_downloads=_parse_int("MAX_CONCURRENT_DOWNLOADS", 4, 1),
             max_links_per_message=_parse_int("MAX_LINKS_PER_MESSAGE", 3, 1),
