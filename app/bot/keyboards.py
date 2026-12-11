@@ -21,26 +21,33 @@ def build_media_keyboard(audio_key: str | None) -> InlineKeyboardMarkup | None:
 
 
 def build_direct_link_keyboard(
-    direct_url: str,
+    direct_url: str | None,
     audio_key: str | None = None,
-) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text="⬇️ Скачать видео по прямой ссылке",
-                url=direct_url,
-            )
-        ]
-    ]
+    *,
+    link_text: str = "⬇️ Скачать видео по прямой ссылке",
+    audio_text: str = "🎵 Скачать аудио (MP3)",
+) -> InlineKeyboardMarkup | None:
+    rows: list[list[InlineKeyboardButton]] = []
     if audio_key:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🎵 Скачать аудио (MP3)",
+                    text=audio_text,
                     callback_data=f"aud:{audio_key}",
                 )
             ]
         )
+    if direct_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=link_text,
+                    url=direct_url,
+                )
+            ]
+        )
+    if not rows:
+        return None
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

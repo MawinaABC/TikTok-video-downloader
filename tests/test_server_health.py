@@ -2,8 +2,13 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from app.config import Config
-from app.main import create_bot, create_dispatcher, create_health_app, create_webhook_app
-from app.services.tiktok import TikTokService
+from app.main import (
+    create_bot,
+    create_dispatcher,
+    create_downloader,
+    create_health_app,
+    create_webhook_app,
+)
 
 
 @pytest.mark.asyncio
@@ -15,6 +20,7 @@ async def test_health_endpoints():
         data = await resp_root.json()
         assert data["status"] == "ok"
         assert data["mode"] == "webhook"
+        assert set(data["platforms"]) == {"tiktok", "instagram", "youtube"}
 
         resp_health = await client.get("/health")
         assert resp_health.status == 200
@@ -30,12 +36,12 @@ async def test_webhook_rejects_missing_secret(monkeypatch):
     monkeypatch.setenv("WEBHOOK_SECRET", "super-secret-token-123")
     cfg = Config.from_env()
 
-    service = TikTokService()
+    downloader = create_downloader(cfg)
     bot = create_bot(cfg)
-    dp = create_dispatcher(cfg, service)
+    dp = create_dispatcher(cfg, downloader)
 
     # Clear startup hooks so TestServer does not hit real Telegram API during unit test
-    app = create_webhook_app(cfg, dp, bot, service)
+    app = create_webhook_app(cfg, dp, bot, downloader)
     app.on_startup.clear()
     app.on_shutdown.clear()
 
@@ -47,5 +53,5 @@ async def test_webhook_rejects_missing_secret(monkeypatch):
             resp_unauth = await client.post("/webhook", json={"update_id": 1})
             assert resp_unauth.status == 401
     finally:
-        await service.close()
+        await downloader.close()
         await bot.session.close()

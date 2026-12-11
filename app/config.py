@@ -59,6 +59,10 @@ class Config:
     max_telegram_file_bytes: int
     request_timeout_seconds: int
     download_timeout_seconds: int
+    youtube_cookies: str | None
+    instagram_cookies: str | None
+    proxy_url: str | None
+    ffmpeg_location: str | None
     log_level: str
 
     @property
@@ -125,11 +129,15 @@ class Config:
                 "KEEP_ALIVE_INTERVAL_SECONDS", 600, minimum=60
             ),
             user_cooldown_seconds=_parse_float("USER_COOLDOWN_SECONDS", 3.0, 0.0),
-            max_concurrent_downloads=_parse_int("MAX_CONCURRENT_DOWNLOADS", 4, 1),
+            max_concurrent_downloads=_parse_int("MAX_CONCURRENT_DOWNLOADS", 2, 1),
             max_links_per_message=_parse_int("MAX_LINKS_PER_MESSAGE", 3, 1),
             max_telegram_file_bytes=int(49.5 * 1024 * 1024),
             request_timeout_seconds=_parse_int("REQUEST_TIMEOUT_SECONDS", 25, 5),
-            download_timeout_seconds=_parse_int("DOWNLOAD_TIMEOUT_SECONDS", 120, 15),
+            download_timeout_seconds=_parse_int("DOWNLOAD_TIMEOUT_SECONDS", 180, 15),
+            youtube_cookies=os.getenv("YOUTUBE_COOKIES", "").strip() or None,
+            instagram_cookies=os.getenv("INSTAGRAM_COOKIES", "").strip() or None,
+            proxy_url=os.getenv("PROXY_URL", "").strip() or None,
+            ffmpeg_location=os.getenv("FFMPEG_LOCATION", "").strip() or None,
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         )
 

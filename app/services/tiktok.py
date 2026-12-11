@@ -133,14 +133,17 @@ class TikTokService:
         request_timeout_seconds: int = 25,
         download_timeout_seconds: int = 120,
         tikwm_min_interval: float = 1.05,
+        proxy_url: str | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self.max_telegram_file_bytes = max_telegram_file_bytes
         self.request_timeout_seconds = request_timeout_seconds
         self.download_timeout_seconds = download_timeout_seconds
+        self.proxy_url = proxy_url
         self._tikwm_min_interval = tikwm_min_interval
 
         self._session: aiohttp.ClientSession | None = None
-        self._download_semaphore = asyncio.Semaphore(max_concurrent_downloads)
+        self._download_semaphore = semaphore or asyncio.Semaphore(max_concurrent_downloads)
         self._tikwm_lock = asyncio.Lock()
         self._last_tikwm_call: float = 0.0
 
@@ -305,9 +308,12 @@ class TikTokService:
             "no_warnings": True,
             "noplaylist": True,
             "skip_download": True,
+            "noprogress": True,
             "socket_timeout": self.request_timeout_seconds,
             "http_headers": {"User-Agent": USER_AGENT},
         }
+        if self.proxy_url:
+            opts["proxy"] = self.proxy_url
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
@@ -459,9 +465,12 @@ class TikTokService:
             "format": best_fmt_id,
             "outtmpl": outtmpl,
             "max_filesize": self.max_telegram_file_bytes,
+            "noprogress": True,
             "socket_timeout": self.request_timeout_seconds,
             "http_headers": {"User-Agent": USER_AGENT},
         }
+        if self.proxy_url:
+            opts["proxy"] = self.proxy_url
         with yt_dlp.YoutubeDL(opts) as ydl:
             dl_info = ydl.extract_info(url, download=True)
             filename = ydl.prepare_filename(dl_info)

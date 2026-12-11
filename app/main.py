@@ -15,8 +15,8 @@ from app.bot.handlers import create_router
 from app.bot.middlewares import UpdateDeduplicationMiddleware
 from app.bot.storage import AudioCache, CooldownTracker, UserSettingsStore
 from app.config import Config
+from app.services.downloader import MediaDownloader
 from app.services.keep_alive import SelfKeepAlive
-from app.services.tiktok import TikTokService
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,20 @@ def create_bot(config: Config) -> Bot:
     )
 
 
-def create_dispatcher(config: Config, tiktok_service: TikTokService) -> Dispatcher:
+def create_downloader(config: Config) -> MediaDownloader:
+    return MediaDownloader(
+        max_telegram_file_bytes=config.max_telegram_file_bytes,
+        max_concurrent_downloads=config.max_concurrent_downloads,
+        request_timeout_seconds=config.request_timeout_seconds,
+        download_timeout_seconds=config.download_timeout_seconds,
+        youtube_cookies=config.youtube_cookies,
+        instagram_cookies=config.instagram_cookies,
+        proxy_url=config.proxy_url,
+        ffmpeg_location=config.ffmpeg_location,
+    )
+
+
+def create_dispatcher(config: Config, downloader: MediaDownloader) -> Dispatcher:
     dp = Dispatcher()
     dp.update.outer_middleware(UpdateDeduplicationMiddleware())
 
@@ -46,7 +59,7 @@ def create_dispatcher(config: Config, tiktok_service: TikTokService) -> Dispatch
 
     dp.include_router(
         create_router(
-            tiktok_service=tiktok_service,
+            downloader=downloader,
             settings_store=settings_store,
             audio_cache=audio_cache,
             cooldown_tracker=cooldown_tracker,
@@ -73,6 +86,7 @@ def create_health_app(mode: str) -> web.Application:
             {
                 "status": "ok",
                 "service": "tiktok-video-downloader-bot",
+                "platforms": ["tiktok", "instagram", "youtube"],
                 "mode": mode,
             }
         )
@@ -87,7 +101,7 @@ def create_webhook_app(
     config: Config,
     dp: Dispatcher,
     bot: Bot,
-    tiktok_service: TikTokService,
+    downloader: MediaDownloader,
 ) -> web.Application:
     app = create_health_app(mode="webhook")
     keep_alive: SelfKeepAlive | None = (
@@ -118,7 +132,7 @@ def create_webhook_app(
         logger.info("Shutting down bot cleanly (preserving Telegram webhook)...")
         if keep_alive is not None:
             await keep_alive.stop()
-        await tiktok_service.close()
+        await downloader.close()
         await bot.session.close()
 
     dp.startup.register(on_startup)
@@ -136,14 +150,9 @@ def create_webhook_app(
 
 
 async def _run_polling(config: Config) -> None:
-    tiktok_service = TikTokService(
-        max_telegram_file_bytes=config.max_telegram_file_bytes,
-        max_concurrent_downloads=config.max_concurrent_downloads,
-        request_timeout_seconds=config.request_timeout_seconds,
-        download_timeout_seconds=config.download_timeout_seconds,
-    )
+    downloader = create_downloader(config)
     bot = create_bot(config)
-    dp = create_dispatcher(config, tiktok_service)
+    dp = create_dispatcher(config, downloader)
 
     runner: web.AppRunner | None = None
     try:
@@ -166,20 +175,15 @@ async def _run_polling(config: Config) -> None:
     finally:
         if runner is not None:
             await runner.cleanup()
-        await tiktok_service.close()
+        await downloader.close()
         await bot.session.close()
 
 
 def _run_webhook(config: Config) -> None:
-    tiktok_service = TikTokService(
-        max_telegram_file_bytes=config.max_telegram_file_bytes,
-        max_concurrent_downloads=config.max_concurrent_downloads,
-        request_timeout_seconds=config.request_timeout_seconds,
-        download_timeout_seconds=config.download_timeout_seconds,
-    )
+    downloader = create_downloader(config)
     bot = create_bot(config)
-    dp = create_dispatcher(config, tiktok_service)
-    app = create_webhook_app(config, dp, bot, tiktok_service)
+    dp = create_dispatcher(config, downloader)
+    app = create_webhook_app(config, dp, bot, downloader)
     logger.info("Starting aiohttp webhook server on %s:%d", config.host, config.port)
     web.run_app(app, host=config.host, port=config.port, access_log=None)
 

@@ -1,3 +1,6 @@
+import base64
+from pathlib import Path
+
 import pytest
 from aiogram.types import Update
 
@@ -5,7 +8,8 @@ from app.bot.handlers import TELEGRAM_CAPTION_LIMIT, build_caption, format_count
 from app.bot.middlewares import UpdateDeduplicationMiddleware
 from app.bot.storage import AudioCache, AudioTrackRef, CooldownTracker, UserSettingsStore
 from app.config import Config
-from app.services.models import MediaType, TikTokAuthor, TikTokMedia
+from app.services.cookies import decode_cookies_text, temporary_cookiefile
+from app.services.models import MediaType, Platform, TikTokAuthor, TikTokMedia
 
 
 def test_user_settings_toggles_and_eviction():
@@ -29,17 +33,44 @@ def test_user_settings_toggles_and_eviction():
 
 def test_audio_cache_keys_fit_telegram_callback_limit():
     cache = AudioCache()
-    key = cache.put(
+    tt_key = cache.put(
         AudioTrackRef(
             music_url="https://cdn.example.com/audio.mp3",
             title="Track",
             performer="Artist",
             video_id="7345678901234567890",
+            platform=Platform.TIKTOK,
         )
     )
-    assert key == "id:7345678901234567890"
-    assert len(f"aud:{key}".encode("utf-8")) <= 64
-    assert cache.get(key) is not None
+    assert tt_key == "tt:7345678901234567890"
+    assert len(f"aud:{tt_key}".encode("utf-8")) <= 64
+    assert cache.get(tt_key) is not None
+
+    yt_key = cache.put(
+        AudioTrackRef(
+            music_url=None,
+            title="YT Video",
+            performer="YT Channel",
+            video_id="dQw4w9WgXcQ",
+            platform=Platform.YOUTUBE,
+            source_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+    )
+    assert yt_key == "yt:dQw4w9WgXcQ"
+    assert len(f"aud:{yt_key}".encode("utf-8")) <= 64
+
+    ig_key = cache.put(
+        AudioTrackRef(
+            music_url=None,
+            title="Reel",
+            performer="@creator",
+            video_id="C9abcDEF123",
+            platform=Platform.INSTAGRAM,
+            source_url="https://www.instagram.com/reel/C9abcDEF123/",
+        )
+    )
+    assert ig_key == "ig:C9abcDEF123"
+    assert len(f"aud:{ig_key}".encode("utf-8")) <= 64
 
     anon_key = cache.put(
         AudioTrackRef(
@@ -51,6 +82,26 @@ def test_audio_cache_keys_fit_telegram_callback_limit():
     )
     assert anon_key.startswith("k:")
     assert len(f"aud:{anon_key}".encode("utf-8")) <= 64
+
+
+def test_cookies_decoding_and_cleanup(tmp_path: Path):
+    raw_netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"
+    encoded = base64.b64encode(raw_netscape.encode("utf-8")).decode("ascii")
+
+    assert decode_cookies_text(raw_netscape) == raw_netscape.strip()
+    assert decode_cookies_text(encoded) == raw_netscape
+
+    with temporary_cookiefile(encoded) as path:
+        assert path is not None
+        assert path.exists()
+        assert "SID\tabc123" in path.read_text(encoding="utf-8")
+    assert not path.exists()
+
+    existing = tmp_path / "cookies.txt"
+    existing.write_text(raw_netscape, encoding="utf-8")
+    with temporary_cookiefile(str(existing)) as path2:
+        assert path2 == existing
+    assert existing.exists()
 
 
 def test_cooldown_tracker():

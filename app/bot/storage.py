@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+
+from app.services.models import Platform
 
 
 @dataclass
@@ -15,10 +18,12 @@ class UserSettings:
 
 @dataclass(frozen=True)
 class AudioTrackRef:
-    music_url: str
+    music_url: str | None
     title: str
     performer: str
     video_id: str | None = None
+    platform: Platform = Platform.TIKTOK
+    source_url: str = ""
 
 
 class UserSettingsStore:
@@ -59,7 +64,7 @@ class UserSettingsStore:
 
 
 class AudioCache:
-    """Bounded TTL cache for TikTok audio URLs behind inline buttons."""
+    """Bounded TTL cache for TikTok, Instagram, and YouTube audio track refs behind inline buttons."""
 
     def __init__(self, max_items: int = 2_000, ttl_seconds: float = 86_400.0) -> None:
         self._max_items = max_items
@@ -67,12 +72,9 @@ class AudioCache:
         self._entries: OrderedDict[str, tuple[float, AudioTrackRef]] = OrderedDict()
 
     def put(self, ref: AudioTrackRef) -> str:
-        """Store audio track reference and return a compact callback key."""
+        """Store audio track reference and return a compact callback key (<= 50 bytes)."""
         self._purge_expired()
-        if ref.video_id and ref.video_id.isdigit() and len(ref.video_id) <= 32:
-            key = f"id:{ref.video_id}"
-        else:
-            key = f"k:{secrets.token_hex(6)}"
+        key = self._build_key(ref)
 
         self._entries[key] = (time.monotonic() + self._ttl, ref)
         self._entries.move_to_end(key)
@@ -81,6 +83,17 @@ class AudioCache:
             self._entries.popitem(last=False)
 
         return key
+
+    @staticmethod
+    def _build_key(ref: AudioTrackRef) -> str:
+        vid = (ref.video_id or "").strip()
+        if ref.platform is Platform.TIKTOK and vid.isdigit() and len(vid) <= 32:
+            return f"tt:{vid}"
+        if ref.platform is Platform.YOUTUBE and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+            return f"yt:{vid}"
+        if ref.platform is Platform.INSTAGRAM and re.fullmatch(r"[A-Za-z0-9_-]{5,40}", vid):
+            return f"ig:{vid}"
+        return f"k:{secrets.token_hex(6)}"
 
     def get(self, key: str) -> AudioTrackRef | None:
         item = self._entries.get(key)
