@@ -23,6 +23,7 @@ from app.bot.keyboards import (
     build_direct_link_keyboard,
     build_media_keyboard,
     build_settings_keyboard,
+    build_youtube_fallback_keyboard,
 )
 from app.bot.storage import (
     AudioCache,
@@ -40,6 +41,7 @@ from app.services.models import (
     MediaType,
     MediaUnavailableError,
     Platform,
+    YouTubeFallbackCardError,
 )
 from app.services.url_parser import (
     ParsedMediaUrl,
@@ -746,6 +748,31 @@ async def _process_single_url(
         await _safe_delete_message(status_msg)
         await message.answer(
             f"📦 {prefix}Файл оказался слишком большим для отправки через Telegram (лимит 50 МБ).",
+            reply_parameters=reply_params,
+        )
+
+    except YouTubeFallbackCardError as exc:
+        await _safe_delete_message(status_msg)
+        caption = (
+            f"🎬 <b>{html.escape(exc.title)}</b>\n"
+            f"👤 {html.escape(exc.author_name)} • YouTube\n\n"
+            f"ℹ️ {prefix}{html.escape(str(exc))}"
+        )[:TELEGRAM_CAPTION_LIMIT]
+        keyboard = build_youtube_fallback_keyboard(exc.video_url)
+        if exc.thumbnail_url:
+            try:
+                await message.answer_photo(
+                    photo=exc.thumbnail_url,
+                    caption=caption,
+                    reply_markup=keyboard,
+                    reply_parameters=reply_params,
+                )
+                return
+            except Exception as photo_exc:
+                logger.debug("Could not send YouTube fallback card photo: %s", photo_exc)
+        await message.answer(
+            caption,
+            reply_markup=keyboard,
             reply_parameters=reply_params,
         )
 

@@ -32,6 +32,12 @@ class MediaDownloader:
         instagram_cookies: str | None = None,
         proxy_url: str | None = None,
         ffmpeg_location: str | None = None,
+        rapidapi_key: str | None = None,
+        rapidapi_youtube_host: str = "ytstream-download-youtube-videos.p.rapidapi.com",
+        cobalt_api_url: str | None = None,
+        cobalt_api_key: str | None = None,
+        youtube_worker_url: str | None = None,
+        youtube_worker_token: str | None = None,
     ) -> None:
         self._semaphore = asyncio.Semaphore(max_concurrent_downloads)
 
@@ -61,6 +67,12 @@ class MediaDownloader:
             cookies_raw=youtube_cookies,
             proxy_url=proxy_url,
             ffmpeg_location=ffmpeg_location,
+            rapidapi_key=rapidapi_key,
+            rapidapi_youtube_host=rapidapi_youtube_host,
+            cobalt_api_url=cobalt_api_url,
+            cobalt_api_key=cobalt_api_key,
+            youtube_worker_url=youtube_worker_url,
+            youtube_worker_token=youtube_worker_token,
             semaphore=self._semaphore,
         )
 

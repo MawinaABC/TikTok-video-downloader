@@ -47,6 +47,12 @@ def create_downloader(config: Config) -> MediaDownloader:
         instagram_cookies=config.instagram_cookies,
         proxy_url=config.proxy_url,
         ffmpeg_location=config.ffmpeg_location,
+        rapidapi_key=config.rapidapi_key,
+        rapidapi_youtube_host=config.rapidapi_youtube_host,
+        cobalt_api_url=config.cobalt_api_url,
+        cobalt_api_key=config.cobalt_api_key,
+        youtube_worker_url=config.youtube_worker_url,
+        youtube_worker_token=config.youtube_worker_token,
     )
 
 
@@ -79,9 +85,20 @@ async def register_bot_commands(bot: Bot) -> None:
     await bot.set_my_commands(commands)
 
 
-def create_health_app(mode: str, ffmpeg_location: str | None = None) -> web.Application:
+def create_health_app(
+    mode: str,
+    ffmpeg_location: str | None = None,
+    youtube_providers: list[str] | None = None,
+) -> web.Application:
     app = web.Application()
-    capabilities = runtime_capabilities(ffmpeg_location)
+    capabilities: dict[str, object] = {
+        **runtime_capabilities(ffmpeg_location),
+        "youtube_providers": (
+            list(youtube_providers)
+            if youtube_providers is not None
+            else ["yt-dlp", "invidious"]
+        ),
+    }
 
     async def health_handler(_request: web.Request) -> web.Response:
         return web.json_response(
@@ -106,7 +123,11 @@ def create_webhook_app(
     bot: Bot,
     downloader: MediaDownloader,
 ) -> web.Application:
-    app = create_health_app(mode="webhook", ffmpeg_location=config.ffmpeg_location)
+    app = create_health_app(
+        mode="webhook",
+        ffmpeg_location=config.ffmpeg_location,
+        youtube_providers=downloader.youtube.active_provider_names,
+    )
     keep_alive: SelfKeepAlive | None = (
         SelfKeepAlive(
             f"{config.webhook_base_url}/health",
@@ -161,7 +182,11 @@ async def _run_polling(config: Config) -> None:
     try:
         if config.port_explicit:
             # Expose health server if running polling mode inside a web service container
-            health_app = create_health_app(mode="polling")
+            health_app = create_health_app(
+                mode="polling",
+                ffmpeg_location=config.ffmpeg_location,
+                youtube_providers=downloader.youtube.active_provider_names,
+            )
             runner = web.AppRunner(health_app)
             await runner.setup()
             site = web.TCPSite(runner, host=config.host, port=config.port)

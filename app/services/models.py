@@ -174,6 +174,27 @@ class FileTooLargeError(MediaError):
         self.can_fallback_audio = can_fallback_audio
 
 
+class YouTubeFallbackCardError(MediaError):
+    """Raised when server-side YouTube extraction is blocked, carrying oEmbed card metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        video_url: str,
+        video_id: str | None = None,
+        title: str = "YouTube",
+        author_name: str = "YouTube",
+        thumbnail_url: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.video_url = video_url
+        self.video_id = video_id
+        self.title = title
+        self.author_name = author_name
+        self.thumbnail_url = thumbnail_url
+
+
 # Backward-compatible exception aliases
 TikTokError = MediaError
 TikTokUnavailableError = MediaUnavailableError

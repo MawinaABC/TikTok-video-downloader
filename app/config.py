@@ -63,6 +63,12 @@ class Config:
     instagram_cookies: str | None
     proxy_url: str | None
     ffmpeg_location: str | None
+    rapidapi_key: str | None
+    rapidapi_youtube_host: str
+    cobalt_api_url: str | None
+    cobalt_api_key: str | None
+    youtube_worker_url: str | None
+    youtube_worker_token: str | None
     log_level: str
 
     @property
@@ -138,6 +144,22 @@ class Config:
             instagram_cookies=os.getenv("INSTAGRAM_COOKIES", "").strip() or None,
             proxy_url=os.getenv("PROXY_URL", "").strip() or None,
             ffmpeg_location=os.getenv("FFMPEG_LOCATION", "").strip() or None,
+            rapidapi_key=os.getenv("RAPIDAPI_KEY", "").strip() or None,
+            rapidapi_youtube_host=(
+                os.getenv(
+                    "RAPIDAPI_YOUTUBE_HOST",
+                    "ytstream-download-youtube-videos.p.rapidapi.com",
+                ).strip()
+                or "ytstream-download-youtube-videos.p.rapidapi.com"
+            ),
+            cobalt_api_url=(
+                os.getenv("COBALT_API_URL", "").strip().rstrip("/") or None
+            ),
+            cobalt_api_key=os.getenv("COBALT_API_KEY", "").strip() or None,
+            youtube_worker_url=(
+                os.getenv("YOUTUBE_WORKER_URL", "").strip().rstrip("/") or None
+            ),
+            youtube_worker_token=os.getenv("YOUTUBE_WORKER_TOKEN", "").strip() or None,
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         )
 

@@ -51,6 +51,25 @@ def build_direct_link_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def build_youtube_fallback_keyboard(video_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="▶️ Открыть на YouTube",
+                    url=video_url,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌐 Скачать в браузере (cobalt.tools)",
+                    url="https://cobalt.tools/",
+                )
+            ],
+        ]
+    )
+
+
 def build_settings_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
     quality_label = "HD (максимальное)" if settings.prefer_hd else "Стандарт (быстрее)"
     caption_label = "Вкл" if settings.show_caption else "Выкл"
