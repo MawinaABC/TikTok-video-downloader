@@ -90,8 +90,39 @@ def resolve_ffmpeg_location(configured: str | None = None) -> str | None:
     return None
 
 
+def _find_node_bin() -> str | None:
+    try:
+        import nodejs_wheel  # type: ignore[import-not-found]
+
+        bin_dir = getattr(nodejs_wheel, "executable", None)
+        if bin_dir:
+            cand = Path(bin_dir)
+            if cand.is_file():
+                return str(cand)
+        get_bin = getattr(nodejs_wheel, "get_node_bin", None)
+        if callable(get_bin):
+            cand = Path(get_bin())
+            if cand.is_file():
+                return str(cand)
+    except Exception:
+        pass
+
+    try:
+        import nodejs_wheel_binaries  # type: ignore[import-not-found]
+
+        pkg_dir = Path(nodejs_wheel_binaries.__file__).resolve().parent
+        for rel in ("bin/node", "node.exe", "bin/node.exe"):
+            cand = pkg_dir / rel
+            if cand.is_file():
+                return str(cand)
+    except Exception:
+        pass
+
+    return shutil.which("node")
+
+
 def detect_js_runtimes() -> dict[str, dict[str, str]] | None:
-    """Return yt-dlp js_runtimes config for bundled PyPI Deno, system Deno, or Node."""
+    """Return yt-dlp js_runtimes config for bundled PyPI Deno/Node or system binaries."""
     runtimes: dict[str, dict[str, str]] = {}
 
     deno_path: str | None = None
@@ -110,8 +141,27 @@ def detect_js_runtimes() -> dict[str, dict[str, str]] | None:
     if deno_path:
         runtimes["deno"] = {"path": deno_path}
 
-    node_path = shutil.which("node")
+    node_path = _find_node_bin()
     if node_path:
         runtimes["node"] = {"path": node_path}
 
     return runtimes or None
+
+
+def runtime_capabilities(ffmpeg_location: str | None = None) -> dict[str, bool]:
+    """Return non-sensitive runtime binary availability for /health diagnostics."""
+    runtimes = detect_js_runtimes() or {}
+    has_pytubefix = False
+    try:
+        import pytubefix  # noqa: F401
+
+        has_pytubefix = True
+    except Exception:
+        pass
+
+    return {
+        "ffmpeg": bool(resolve_ffmpeg_location(ffmpeg_location)),
+        "deno": "deno" in runtimes,
+        "node": "node" in runtimes,
+        "pytubefix": has_pytubefix,
+    }

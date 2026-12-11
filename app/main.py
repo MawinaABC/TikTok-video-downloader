@@ -15,6 +15,7 @@ from app.bot.handlers import create_router
 from app.bot.middlewares import UpdateDeduplicationMiddleware
 from app.bot.storage import AudioCache, CooldownTracker, UserSettingsStore
 from app.config import Config
+from app.services.cookies import runtime_capabilities
 from app.services.downloader import MediaDownloader
 from app.services.keep_alive import SelfKeepAlive
 
@@ -78,8 +79,9 @@ async def register_bot_commands(bot: Bot) -> None:
     await bot.set_my_commands(commands)
 
 
-def create_health_app(mode: str) -> web.Application:
+def create_health_app(mode: str, ffmpeg_location: str | None = None) -> web.Application:
     app = web.Application()
+    capabilities = runtime_capabilities(ffmpeg_location)
 
     async def health_handler(_request: web.Request) -> web.Response:
         return web.json_response(
@@ -88,6 +90,7 @@ def create_health_app(mode: str) -> web.Application:
                 "service": "tiktok-video-downloader-bot",
                 "platforms": ["tiktok", "instagram", "youtube"],
                 "mode": mode,
+                "runtime": capabilities,
             }
         )
 
@@ -103,7 +106,7 @@ def create_webhook_app(
     bot: Bot,
     downloader: MediaDownloader,
 ) -> web.Application:
-    app = create_health_app(mode="webhook")
+    app = create_health_app(mode="webhook", ffmpeg_location=config.ffmpeg_location)
     keep_alive: SelfKeepAlive | None = (
         SelfKeepAlive(
             f"{config.webhook_base_url}/health",

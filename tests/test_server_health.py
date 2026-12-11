@@ -21,6 +21,10 @@ async def test_health_endpoints():
         assert data["status"] == "ok"
         assert data["mode"] == "webhook"
         assert set(data["platforms"]) == {"tiktok", "instagram", "youtube"}
+        assert data["runtime"]["ffmpeg"] is True
+        assert data["runtime"]["deno"] is True
+        assert data["runtime"]["node"] is True
+        assert data["runtime"]["pytubefix"] is True
 
         resp_health = await client.get("/health")
         assert resp_health.status == 200
