@@ -19,6 +19,7 @@ from app.services.models import (
 )
 from app.services.url_parser import extract_youtube_video_id
 from app.services.youtube_providers import (
+    DEFAULT_RAPIDAPI_YOUTUBE_HOST,
     CobaltYouTubeProvider,
     InvidiousYouTubeProvider,
     RapidAPIYouTubeProvider,
@@ -60,7 +61,7 @@ class YouTubeService:
         proxy_url: str | None = None,
         ffmpeg_location: str | None = None,
         rapidapi_key: str | None = None,
-        rapidapi_youtube_host: str = "ytstream-download-youtube-videos.p.rapidapi.com",
+        rapidapi_youtube_host: str = DEFAULT_RAPIDAPI_YOUTUBE_HOST,
         cobalt_api_url: str | None = None,
         cobalt_api_key: str | None = None,
         youtube_worker_url: str | None = None,
@@ -79,9 +80,10 @@ class YouTubeService:
             api_key=rapidapi_key,
             api_host=rapidapi_youtube_host,
             max_telegram_file_bytes=max_telegram_file_bytes,
-            request_timeout_seconds=min(request_timeout_seconds, 20),
+            request_timeout_seconds=max(request_timeout_seconds, 90),
             download_timeout_seconds=min(download_timeout_seconds, 120),
             ffmpeg_location=self._ffmpeg_location,
+            proxy_url=proxy_url,
         )
         self.cobalt = CobaltYouTubeProvider(
             api_url=cobalt_api_url,

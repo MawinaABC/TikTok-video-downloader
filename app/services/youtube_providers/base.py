@@ -426,6 +426,7 @@ async def stream_url_to_file(
     media: MediaItem | None = None,
     mirror_base: str | None = None,
     itag: Any = None,
+    proxy: str | None = None,
 ) -> int:
     candidates = [url]
     if mirror_base:
@@ -444,7 +445,11 @@ async def stream_url_to_file(
         written = 0
         try:
             async with session.get(
-                cand_url, headers=headers, timeout=timeout, allow_redirects=True
+                cand_url,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=True,
+                proxy=proxy,
             ) as resp:
                 if resp.status not in (200, 206):
                     raise MediaDownloadError(f"Ошибка загрузки потока (HTTP {resp.status}).")

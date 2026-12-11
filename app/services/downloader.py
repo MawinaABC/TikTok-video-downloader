@@ -16,6 +16,7 @@ from app.services.models import (
 from app.services.tiktok import TikTokService
 from app.services.url_parser import ParsedMediaUrl
 from app.services.youtube import YouTubeService
+from app.services.youtube_providers import DEFAULT_RAPIDAPI_YOUTUBE_HOST
 
 
 class MediaDownloader:
@@ -33,7 +34,7 @@ class MediaDownloader:
         proxy_url: str | None = None,
         ffmpeg_location: str | None = None,
         rapidapi_key: str | None = None,
-        rapidapi_youtube_host: str = "ytstream-download-youtube-videos.p.rapidapi.com",
+        rapidapi_youtube_host: str = DEFAULT_RAPIDAPI_YOUTUBE_HOST,
         cobalt_api_url: str | None = None,
         cobalt_api_key: str | None = None,
         youtube_worker_url: str | None = None,

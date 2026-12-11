@@ -12,12 +12,16 @@ from app.services.youtube_providers.base import (
 )
 from app.services.youtube_providers.cobalt import CobaltYouTubeProvider
 from app.services.youtube_providers.invidious import InvidiousYouTubeProvider
-from app.services.youtube_providers.rapidapi import RapidAPIYouTubeProvider
+from app.services.youtube_providers.rapidapi import (
+    DEFAULT_RAPIDAPI_YOUTUBE_HOST,
+    RapidAPIYouTubeProvider,
+)
 from app.services.youtube_providers.remote_worker import RemoteWorkerYouTubeProvider
 from app.services.youtube_providers.ytdlp_provider import YtDlpYouTubeProvider
 
 __all__ = [
     "CobaltYouTubeProvider",
+    "DEFAULT_RAPIDAPI_YOUTUBE_HOST",
     "InvidiousYouTubeProvider",
     "RapidAPIYouTubeProvider",
     "RemoteWorkerYouTubeProvider",

@@ -28,6 +28,7 @@ from app.services.youtube import (
     select_youtube_format,
 )
 from app.services.youtube_providers import (
+    DEFAULT_RAPIDAPI_YOUTUBE_HOST,
     CobaltYouTubeProvider,
     InvidiousYouTubeProvider,
     RapidAPIYouTubeProvider,
@@ -519,3 +520,140 @@ def test_youtube_fallback_keyboard_buttons():
     assert len(kb.inline_keyboard) == 2
     assert kb.inline_keyboard[0][0].url == "https://www.youtube.com/watch?v=vC-zP9_Yh2c"
     assert kb.inline_keyboard[1][0].url == "https://cobalt.tools/"
+
+
+@pytest.mark.asyncio
+async def test_rapidapi_fastsaver_video_audio_and_quality_fallback(monkeypatch, tmp_path: Path):
+    seen_formats: list[str] = []
+    seen_hosts: list[str | None] = []
+    seen_keys: list[str | None] = []
+
+    mp4_payload = b"\x00\x00\x00\x24ftypisom" + (b"\x00" * 2048)
+    oversized_payload = b"\x00\x00\x00\x24ftypisom" + (b"\x01" * 10000)
+    mp3_payload = b"ID3\x04\x00\x00\x00\x00\x01\x05" + (b"\xff" * 2048)
+
+    async def download_handler(request: web.Request) -> web.Response:
+        seen_hosts.append(request.headers.get("x-rapidapi-host"))
+        seen_keys.append(request.headers.get("x-rapidapi-key"))
+        body = await request.json()
+        fmt = body["format"]
+        seen_formats.append(fmt)
+        base = f"http://{request.host}"
+        if "PRIVATE0000" in body["url"]:
+            return web.json_response({"ok": False, "detail": "Video is private"}, status=400)
+        if fmt == "720p":
+            return web.json_response(
+                {
+                    "ok": True,
+                    "video_id": "vC-zP9_Yh2c",
+                    "duration": 57,
+                    "filename": "Chess Demo - ChessMaster (720p, h264).mp4",
+                    "download_url": f"{base}/cdn/big.mp4",
+                }
+            )
+        if fmt == "480p":
+            return web.json_response(
+                {
+                    "ok": True,
+                    "video_id": "vC-zP9_Yh2c",
+                    "duration": 57,
+                    "filename": "Chess Demo - ChessMaster (480p, h264).mp4",
+                    "download_url": f"{base}/cdn/small.mp4",
+                }
+            )
+        if fmt == "mp3":
+            return web.json_response(
+                {
+                    "ok": True,
+                    "video_id": "vC-zP9_Yh2c",
+                    "duration": 57,
+                    "filename": "Chess Demo - ChessMaster.mp3",
+                    "download_url": f"{base}/cdn/audio.mp3",
+                }
+            )
+        return web.json_response({"ok": False, "detail": "unsupported"}, status=400)
+
+    async def big_file_handler(_request: web.Request) -> web.Response:
+        # Simulate tunnel response without Content-Type or Content-Length
+        return web.Response(body=oversized_payload)
+
+    async def small_file_handler(_request: web.Request) -> web.Response:
+        return web.Response(body=mp4_payload)
+
+    async def mp3_file_handler(_request: web.Request) -> web.Response:
+        return web.Response(body=mp3_payload, content_type="application/octet-stream")
+
+    app = web.Application()
+    app.router.add_post("/youtube/download", download_handler)
+    app.router.add_get("/cdn/big.mp4", big_file_handler)
+    app.router.add_get("/cdn/small.mp4", small_file_handler)
+    app.router.add_get("/cdn/audio.mp3", mp3_file_handler)
+
+    async def fake_oembed(_session, _url):
+        return YouTubeOEmbed(
+            title="Chess Demo",
+            author_name="ChessMaster",
+            thumbnail_url=None,
+        )
+
+    monkeypatch.setattr(
+        "app.services.youtube_providers.rapidapi.fetch_youtube_oembed", fake_oembed
+    )
+
+    async with TestServer(app) as server:
+        base = str(server.make_url("")).rstrip("/")
+        provider = RapidAPIYouTubeProvider(
+            api_key="test-key-123",
+            api_host=DEFAULT_RAPIDAPI_YOUTUBE_HOST,
+            max_telegram_file_bytes=4096,
+            base_url=base,
+        )
+        assert provider.is_configured() is True
+        assert provider._is_ytstream_host is False
+
+        async with aiohttp.ClientSession() as session:
+            media = await provider.fetch_media(
+                session, "vC-zP9_Yh2c", "https://www.youtube.com/watch?v=vC-zP9_Yh2c"
+            )
+            assert media is not None
+            assert media.provider == "rapidapi"
+            assert media.title == "Chess Demo"
+            assert media.author.display_name == "ChessMaster"
+            assert seen_formats == []  # 0 RapidAPI credits spent during fetch_media
+
+            # 720p exceeds 4096-byte cap -> automatically falls back to 480p
+            video = await provider.download_video(session, media, tmp_path, prefer_hd=True)
+            assert video.file_path.exists()
+            assert video.size_bytes == len(mp4_payload)
+            assert video.quality_label == "480p"
+            assert video.used_quality_fallback is True
+            assert video.is_hd is False
+            assert media.duration == 57
+            assert seen_formats == ["720p", "480p"]
+
+            # Direct MP3 download without ffmpeg transcode
+            audio = await provider.download_audio(
+                session,
+                "vC-zP9_Yh2c",
+                "https://www.youtube.com/watch?v=vC-zP9_Yh2c",
+                tmp_path,
+                title="Chess Demo",
+                performer="ChessMaster",
+            )
+            assert audio is not None
+            assert audio.file_path.suffix == ".mp3"
+            assert audio.size_bytes == len(mp3_payload)
+            assert seen_formats == ["720p", "480p", "mp3"]
+            assert all(h == DEFAULT_RAPIDAPI_YOUTUBE_HOST for h in seen_hosts)
+            assert all(k == "test-key-123" for k in seen_keys)
+
+            # Private video raises MediaUnavailableError immediately
+            private_media = MediaItem(
+                source_url="https://www.youtube.com/watch?v=PRIVATE0000",
+                media_type=MediaType.VIDEO,
+                platform=Platform.YOUTUBE,
+                video_id="PRIVATE0000",
+                provider="rapidapi",
+            )
+            with pytest.raises(MediaUnavailableError):
+                await provider.download_video(session, private_media, tmp_path, prefer_hd=True)

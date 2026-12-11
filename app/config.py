@@ -3,8 +3,11 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
+
+from app.services.youtube_providers import DEFAULT_RAPIDAPI_YOUTUBE_HOST
 
 
 def _parse_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -89,7 +92,7 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        load_dotenv()
+        load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
         bot_token = os.getenv("BOT_TOKEN", "").strip()
         if not bot_token:
@@ -148,9 +151,9 @@ class Config:
             rapidapi_youtube_host=(
                 os.getenv(
                     "RAPIDAPI_YOUTUBE_HOST",
-                    "ytstream-download-youtube-videos.p.rapidapi.com",
+                    DEFAULT_RAPIDAPI_YOUTUBE_HOST,
                 ).strip()
-                or "ytstream-download-youtube-videos.p.rapidapi.com"
+                or DEFAULT_RAPIDAPI_YOUTUBE_HOST
             ),
             cobalt_api_url=(
                 os.getenv("COBALT_API_URL", "").strip().rstrip("/") or None
