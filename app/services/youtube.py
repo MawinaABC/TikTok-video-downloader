@@ -47,22 +47,15 @@ MIN_MEDIA_BYTES = 1024
 CONTAINER_OVERHEAD_RATIO = 1.05
 
 # Level 1 (yt-dlp) player-client cascade without manual cookies:
-# 1) yt-dlp default clients + bundled Deno/Node EJS
-# 2) web_embedded + tv_simply (lightweight, often bypasses web bot walls)
-# 3) tv + mweb
-# 4) android_vr
+# Kept concise so an IP-blocked cloud server fails over in seconds instead of wasting 80+ seconds
 _YTDLP_CLIENT_PROFILES: tuple[list[str] | None, ...] = (
     None,
-    ["web_embedded", "tv_simply"],
     ["tv", "mweb"],
-    ["android_vr"],
 )
 
-# Level 2 (pytubefix) client cascade:
-# ANDROID_VR needs no PO token; WEB auto-mints BotGuard PO tokens via nodejs-wheel-binaries; TV fallback
+# Level 2 (pytubefix) client cascade (ANDROID_VR needs no PO token; TV fallback)
 _PYTUBEFIX_CLIENTS: tuple[str, ...] = (
     "ANDROID_VR",
-    "WEB",
     "TV",
 )
 
@@ -73,10 +66,12 @@ _PIPED_MIRRORS: tuple[str, ...] = (
 
 _INVIDIOUS_REGISTRY_URL = "https://api.invidious.io/instances.json?sort_by=health"
 _DEFAULT_INVIDIOUS_MIRRORS: tuple[str, ...] = (
+    "https://yt.chocolatemoo53.com",
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
-    "https://yewtu.be",
 )
+
+_DIRECT_BLOCK_COOLDOWN_SECONDS = 900.0  # 15 min circuit breaker when server IP gets 429/IP-blocked
 
 
 def _safe_int(value: Any) -> int | None:
@@ -388,6 +383,25 @@ def select_youtube_format(
     )
 
 
+def _is_ip_block_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "failed to extract any player response",
+            "http error 429",
+            "too many requests",
+            "http error 403",
+            "confirm you're not a bot",
+            "confirm you’re not a bot",
+            "sign in to confirm",
+            "ip is likely being blocked",
+            "botdetection",
+            "bot detection",
+        )
+    )
+
+
 def _classify_ytdlp_error(exc: Exception) -> Exception:
     msg = str(exc).lower()
     if any(
@@ -400,11 +414,13 @@ def _classify_ytdlp_error(exc: Exception) -> Exception:
             "use --cookies",
             "botdetection",
             "bot detection",
+            "http error 429",
+            "too many requests",
+            "ip is likely being blocked",
         )
     ):
         return MediaAuthRequiredError(
-            "YouTube временно запросил проверку антибот-защиты для этого видео. "
-            "Попробуйте повторить чуть позже."
+            "YouTube временно ограничил запросы с сервера. Попробуйте повторить через минуту."
         )
     if any(
         token in msg
@@ -460,6 +476,23 @@ class YouTubeService:
         self._session: aiohttp.ClientSession | None = None
         self._download_semaphore = semaphore or asyncio.Semaphore(max_concurrent_downloads)
         self._invidious_cache: tuple[float, list[str]] = (0.0, [])
+        self._direct_blocked_until: float = 0.0
+
+    @property
+    def _prefer_mirrors_first(self) -> bool:
+        return (
+            not self.cookies_raw
+            and not self.proxy_url
+            and time.monotonic() < self._direct_blocked_until
+        )
+
+    def _mark_direct_ip_blocked(self) -> None:
+        if not self.cookies_raw and not self.proxy_url:
+            self._direct_blocked_until = time.monotonic() + _DIRECT_BLOCK_COOLDOWN_SECONDS
+            logger.warning(
+                "YouTube direct server IP appears rate-limited; prioritizing external mirrors for %.0fs.",
+                _DIRECT_BLOCK_COOLDOWN_SECONDS,
+            )
 
     @property
     def has_ffmpeg(self) -> bool:
@@ -554,6 +587,9 @@ class YouTubeService:
                     url,
                     exc,
                 )
+                # Fast failover on cloud IP hard block instead of burning 60-80s on redundant profiles
+                if _is_ip_block_error(exc):
+                    break
 
         raise bot_wall_exc or last_exc or MediaDownloadError("yt-dlp extraction failed")
 
@@ -876,7 +912,7 @@ class YouTubeService:
         mirrors: list[str] = []
         try:
             session = await self._get_session()
-            timeout = aiohttp.ClientTimeout(total=5)
+            timeout = aiohttp.ClientTimeout(total=10)
             async with session.get(_INVIDIOUS_REGISTRY_URL, timeout=timeout) as resp:
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
@@ -907,7 +943,7 @@ class YouTubeService:
         self, base: str, video_id: str, canonical_url: str
     ) -> MediaItem | None:
         session = await self._get_session()
-        timeout = aiohttp.ClientTimeout(total=5)
+        timeout = aiohttp.ClientTimeout(total=12)
         try:
             async with session.get(f"{base}/streams/{video_id}", timeout=timeout) as resp:
                 if resp.status != 200:
@@ -994,7 +1030,7 @@ class YouTubeService:
         self, base: str, video_id: str, canonical_url: str
     ) -> MediaItem | None:
         session = await self._get_session()
-        timeout = aiohttp.ClientTimeout(total=5)
+        timeout = aiohttp.ClientTimeout(total=16)
         try:
             async with session.get(f"{base}/api/v1/videos/{video_id}", timeout=timeout) as resp:
                 if resp.status != 200:
@@ -1095,7 +1131,7 @@ class YouTubeService:
         except MediaUnavailableError:
             raise
         except Exception as exc:
-            logger.debug("Invidious mirror %s failed for %s: %s", base, video_id, exc)
+            logger.warning("Invidious mirror %s failed for %s: %s", base, video_id, exc)
             return None
 
     async def _fetch_via_piped(self, video_id: str, canonical_url: str) -> MediaItem | None:
@@ -1125,17 +1161,27 @@ class YouTubeService:
 
     async def _fetch_via_public_mirrors(self, video_id: str, canonical_url: str) -> MediaItem | None:
         mirrors = await self._get_invidious_mirrors()
-        tasks = [
-            *(self._probe_single_invidious(b, video_id, canonical_url) for b in mirrors[:3]),
+        coros = [
+            *(self._probe_single_invidious(b, video_id, canonical_url) for b in mirrors[:4]),
             *(self._probe_single_piped(b, video_id, canonical_url) for b in _PIPED_MIRRORS),
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for item in results:
-            if isinstance(item, MediaUnavailableError):
-                raise item
-            if isinstance(item, MediaItem):
-                return item
-        return None
+        tasks = [asyncio.create_task(c) for c in coros]
+        try:
+            for finished in asyncio.as_completed(tasks):
+                try:
+                    item = await finished
+                except MediaUnavailableError:
+                    raise
+                except Exception:
+                    continue
+                if isinstance(item, MediaItem):
+                    return item
+            return None
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def fetch_media_by_id(self, video_id: str) -> MediaItem:
         clean_id = video_id.strip()
@@ -1149,11 +1195,24 @@ class YouTubeService:
             f"https://www.youtube.com/watch?v={video_id_hint}" if video_id_hint else url
         )
 
-        # Level 1: yt-dlp with bundled Deno/Node EJS + client cascade
+        # If server IP recently hit YouTube 429/IP-block, go straight to external mirrors first (~8s)
+        tried_mirrors = False
+        if self._prefer_mirrors_first and video_id_hint:
+            tried_mirrors = True
+            mirror_media = await self._fetch_via_public_mirrors(video_id_hint, canonical_hint)
+            if mirror_media is not None:
+                logger.info(
+                    "YouTube mirror fast-path succeeded for %s via %s",
+                    video_id_hint,
+                    getattr(mirror_media, "_mirror_base", "mirror"),
+                )
+                return mirror_media
+
+        # Level 1: yt-dlp with bundled Deno/Node EJS + client cascade (using canonical /watch URL)
         ytdlp_error: Exception | None = None
         try:
             info, winning_clients = await asyncio.to_thread(
-                self._extract_info_with_cascade_sync, url
+                self._extract_info_with_cascade_sync, canonical_hint
             )
             if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
                 raise MediaUnavailableError(
@@ -1166,7 +1225,7 @@ class YouTubeService:
             title = (info.get("title") or "").strip()
             duration = _safe_int(info.get("duration"))
             canonical_url = info.get("webpage_url") or (
-                f"https://www.youtube.com/watch?v={video_id}" if video_id else url
+                f"https://www.youtube.com/watch?v={video_id}" if video_id else canonical_hint
             )
 
             media = MediaItem(
@@ -1198,9 +1257,10 @@ class YouTubeService:
             raise
         except Exception as exc:
             ytdlp_error = exc
-            logger.warning("YouTube Level 1 (yt-dlp) failed for %s: %s", url, exc)
+            logger.warning("YouTube Level 1 (yt-dlp) failed for %s: %s", canonical_hint, exc)
 
-        # Level 2: pytubefix (ANDROID_VR / WEB auto BotGuard PO-token / TV)
+        # Level 2: pytubefix (ANDROID_VR / TV)
+        pt_blocked = False
         try:
             pt_media = await asyncio.to_thread(self._fetch_via_pytubefix_sync, canonical_hint)
             if pt_media is not None:
@@ -1209,13 +1269,21 @@ class YouTubeService:
         except MediaUnavailableError:
             raise
         except Exception as pt_exc:
-            logger.warning("YouTube Level 2 (pytubefix) failed for %s: %s", url, pt_exc)
+            pt_blocked = _is_ip_block_error(pt_exc)
+            logger.warning("YouTube Level 2 (pytubefix) failed for %s: %s", canonical_hint, pt_exc)
 
-        # Level 3: Public Invidious / Piped mirrors
-        if video_id_hint:
+        if (ytdlp_error is not None and _is_ip_block_error(ytdlp_error)) or pt_blocked:
+            self._mark_direct_ip_blocked()
+
+        # Level 3: Public Invidious / Piped mirrors (bypass server IP via external instance + PO token)
+        if video_id_hint and not tried_mirrors:
             mirror_media = await self._fetch_via_public_mirrors(video_id_hint, canonical_hint)
             if mirror_media is not None:
-                logger.info("YouTube Level 3 (mirror) succeeded for %s", video_id_hint)
+                logger.info(
+                    "YouTube Level 3 (mirror) succeeded for %s via %s",
+                    video_id_hint,
+                    getattr(mirror_media, "_mirror_base", "mirror"),
+                )
                 return mirror_media
 
         if isinstance(ytdlp_error, (MediaAuthRequiredError, MediaDownloadError)):
@@ -1358,21 +1426,23 @@ class YouTubeService:
             v_tmp = dest_dir / f"v_{uuid.uuid4().hex}.{v_ext}"
             a_tmp = dest_dir / f"a_{uuid.uuid4().hex}.{a_ext}"
             try:
-                await self._stream_url_to_file(
-                    vid_fmt["url"],
-                    v_tmp,
-                    max_bytes=self.max_telegram_file_bytes,
-                    media=media,
-                    mirror_base=mirror_base,
-                    itag=vid_fmt.get("itag"),
-                )
-                await self._stream_url_to_file(
-                    aud_fmt["url"],
-                    a_tmp,
-                    max_bytes=self.max_telegram_file_bytes,
-                    media=media,
-                    mirror_base=mirror_base,
-                    itag=aud_fmt.get("itag"),
+                await asyncio.gather(
+                    self._stream_url_to_file(
+                        vid_fmt["url"],
+                        v_tmp,
+                        max_bytes=self.max_telegram_file_bytes,
+                        media=media,
+                        mirror_base=mirror_base,
+                        itag=vid_fmt.get("itag"),
+                    ),
+                    self._stream_url_to_file(
+                        aud_fmt["url"],
+                        a_tmp,
+                        max_bytes=self.max_telegram_file_bytes,
+                        media=media,
+                        mirror_base=mirror_base,
+                        itag=aud_fmt.get("itag"),
+                    ),
                 )
                 mux_args = build_ffmpeg_mux_args(
                     v_tmp, a_tmp, out_path, audio_is_aac=selected.audio_is_aac
@@ -1834,6 +1904,19 @@ class YouTubeService:
         performer: str | None = None,
     ) -> DownloadedAudio:
         async with self._download_semaphore:
+            video_id = extract_youtube_video_id(source_url)
+            if self._prefer_mirrors_first and video_id:
+                try:
+                    mirror_audio = await self._download_audio_via_mirror(
+                        video_id, source_url, dest_dir, title=title, performer=performer
+                    )
+                    if mirror_audio is not None:
+                        return mirror_audio
+                except FileTooLargeError:
+                    raise
+                except Exception as m_exc:
+                    logger.warning("YouTube mirror audio fast-path failed: %s", m_exc)
+
             try:
                 return await asyncio.to_thread(
                     self._download_audio_sync,
@@ -1861,8 +1944,10 @@ class YouTubeService:
                 except Exception as pt_exc:
                     logger.warning("YouTube pytubefix audio fallback failed: %s", pt_exc)
 
+                if _is_ip_block_error(yt_exc):
+                    self._mark_direct_ip_blocked()
+
                 # Level 3: mirrors
-                video_id = extract_youtube_video_id(source_url)
                 if video_id:
                     try:
                         mirror_audio = await self._download_audio_via_mirror(

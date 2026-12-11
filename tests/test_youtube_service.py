@@ -341,4 +341,6 @@ async def test_youtube_falls_back_to_pytubefix_then_mirror_when_ytdlp_fails(monk
     media = await svc.fetch_media("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     assert media.provider == "public_mirror"
     assert media.video_id == "dQw4w9WgXcQ"
+    # Circuit breaker should now be active so next request skips blocked direct IP!
+    assert svc._prefer_mirrors_first is True
     await svc.close()
