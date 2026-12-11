@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import http.cookiejar
+import json
 import logging
 import re
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
@@ -104,6 +107,188 @@ def _classify_instagram_error(exc: Exception) -> Exception:
 def _is_no_video_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return "no video in this post" in msg or "there is no video" in msg
+
+
+def _unescape_ig_url(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = (
+        html_lib.unescape(raw)
+        .replace("\\u0026", "&")
+        .replace("\\/", "/")
+        .strip()
+    )
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    return None
+
+
+def parse_instagram_embed_html(
+    html_text: str,
+    shortcode: str,
+    canonical_url: str,
+) -> MediaItem | None:
+    """Extract video, photo, or carousel metadata from Instagram's public /embed/captioned/ HTML."""
+    shortcode_media: dict[str, Any] | None = None
+
+    # 1. Try structured JSON embedded inside contextJSON / gql_data
+    ctx_match = re.search(r'"contextJSON"\s*:\s*"((?:\\.|[^"\\])+)"', html_text)
+    if ctx_match:
+        try:
+            ctx_raw = json.loads(f'"{ctx_match.group(1)}"')
+            ctx_data = json.loads(ctx_raw)
+            gql = ctx_data.get("gql_data") if isinstance(ctx_data, dict) else None
+            if isinstance(gql, dict) and isinstance(gql.get("shortcode_media"), dict):
+                shortcode_media = gql["shortcode_media"]
+        except Exception:
+            pass
+
+    if shortcode_media is None:
+        sm_match = re.search(r'"shortcode_media"\s*:\s*(\{.+?\})\s*,\s*"extensions"', html_text)
+        if sm_match:
+            try:
+                shortcode_media = json.loads(sm_match.group(1))
+            except Exception:
+                pass
+
+    if isinstance(shortcode_media, dict):
+        owner = shortcode_media.get("owner") if isinstance(shortcode_media.get("owner"), dict) else {}
+        username = owner.get("username") or None
+        full_name = owner.get("full_name") or None
+        author = MediaAuthor(unique_id=username, nickname=full_name, fallback_name="Instagram")
+
+        caption_edges = (
+            (shortcode_media.get("edge_media_to_caption") or {}).get("edges") or []
+        )
+        caption = ""
+        if caption_edges and isinstance(caption_edges[0], dict):
+            caption = str((caption_edges[0].get("node") or {}).get("text") or "").strip()
+
+        likes = _safe_int(
+            (shortcode_media.get("edge_media_preview_like") or {}).get("count")
+        )
+        views = _safe_int(shortcode_media.get("video_view_count"))
+        duration = _safe_int(shortcode_media.get("video_duration"))
+        cover_url = _unescape_ig_url(shortcode_media.get("display_url"))
+
+        sidecar = shortcode_media.get("edge_sidecar_to_children")
+        if isinstance(sidecar, dict) and isinstance(sidecar.get("edges"), list):
+            slides: list[CarouselSlide] = []
+            for edge in sidecar["edges"]:
+                node = edge.get("node") if isinstance(edge, dict) else None
+                if not isinstance(node, dict):
+                    continue
+                is_vid = bool(node.get("is_video"))
+                vid_url = _unescape_ig_url(node.get("video_url"))
+                img_url = _unescape_ig_url(node.get("display_url"))
+                if is_vid and vid_url:
+                    slides.append(
+                        CarouselSlide(url=vid_url, is_video=True, thumbnail_url=img_url)
+                    )
+                elif img_url:
+                    slides.append(CarouselSlide(url=img_url, is_video=False))
+
+            if slides:
+                if not any(s.is_video for s in slides):
+                    return MediaItem(
+                        source_url=canonical_url,
+                        media_type=MediaType.PHOTO_SLIDESHOW,
+                        platform=Platform.INSTAGRAM,
+                        video_id=shortcode,
+                        title=caption,
+                        author=author,
+                        images=[s.url for s in slides],
+                        cover_url=cover_url,
+                        like_count=likes,
+                        provider="ig_embed",
+                    )
+                return MediaItem(
+                    source_url=canonical_url,
+                    media_type=MediaType.MIXED_CAROUSEL,
+                    platform=Platform.INSTAGRAM,
+                    video_id=shortcode,
+                    title=caption,
+                    author=author,
+                    carousel_slides=slides,
+                    cover_url=cover_url,
+                    like_count=likes,
+                    provider="ig_embed",
+                )
+
+        video_url = _unescape_ig_url(shortcode_media.get("video_url"))
+        if shortcode_media.get("is_video") and video_url:
+            return MediaItem(
+                source_url=canonical_url,
+                media_type=MediaType.VIDEO,
+                platform=Platform.INSTAGRAM,
+                video_id=shortcode,
+                title=caption,
+                author=author,
+                duration=duration,
+                hd_video_url=video_url,
+                sd_video_url=video_url,
+                supports_audio_extraction=True,
+                music_title=caption[:60] or f"Instagram {shortcode}",
+                music_author=author.display_name,
+                cover_url=cover_url,
+                play_count=views,
+                like_count=likes,
+                provider="ig_embed",
+            )
+
+        if cover_url:
+            return MediaItem(
+                source_url=canonical_url,
+                media_type=MediaType.PHOTO_SLIDESHOW,
+                platform=Platform.INSTAGRAM,
+                video_id=shortcode,
+                title=caption,
+                author=author,
+                images=[cover_url],
+                cover_url=cover_url,
+                like_count=likes,
+                provider="ig_embed",
+            )
+
+    # 2. Direct regex fallback for video_url or EmbeddedMediaImage inside embed HTML
+    vid_match = re.search(r'"video_url"\s*:\s*"(https?:[^"]+)"', html_text)
+    if vid_match:
+        video_url = _unescape_ig_url(vid_match.group(1))
+        if video_url:
+            return MediaItem(
+                source_url=canonical_url,
+                media_type=MediaType.VIDEO,
+                platform=Platform.INSTAGRAM,
+                video_id=shortcode,
+                author=MediaAuthor(fallback_name="Instagram"),
+                hd_video_url=video_url,
+                sd_video_url=video_url,
+                supports_audio_extraction=True,
+                music_title=f"Instagram {shortcode}",
+                music_author="Instagram",
+                provider="ig_embed",
+            )
+
+    img_match = re.search(
+        r'<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="(https?:[^"]+)"',
+        html_text,
+        re.IGNORECASE,
+    )
+    if img_match:
+        img_url = _unescape_ig_url(img_match.group(1))
+        if img_url:
+            return MediaItem(
+                source_url=canonical_url,
+                media_type=MediaType.PHOTO_SLIDESHOW,
+                platform=Platform.INSTAGRAM,
+                video_id=shortcode,
+                author=MediaAuthor(fallback_name="Instagram"),
+                images=[img_url],
+                cover_url=img_url,
+                provider="ig_embed",
+            )
+
+    return None
 
 
 def _apply_netscape_cookies_to_instaloader(
@@ -444,9 +629,36 @@ class InstagramService:
             raise MediaUnavailableError("Некорректный идентификатор публикации Instagram.")
         return await self.fetch_media(f"https://www.instagram.com/reel/{clean}/")
 
+    async def _fetch_via_embed(self, shortcode: str, canonical_url: str) -> MediaItem | None:
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=15)
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Sec-Fetch-Dest": "iframe",
+            "Sec-Fetch-Mode": "navigate",
+        }
+        for kind in ("reel", "p"):
+            embed_url = f"https://www.instagram.com/{kind}/{shortcode}/embed/captioned/"
+            try:
+                async with session.get(
+                    embed_url, headers=headers, timeout=timeout, allow_redirects=True
+                ) as resp:
+                    if resp.status != 200:
+                        continue
+                    html_text = await resp.text(errors="ignore")
+                parsed = parse_instagram_embed_html(html_text, shortcode, canonical_url)
+                if parsed is not None:
+                    return parsed
+            except Exception as exc:
+                logger.debug("Instagram embed fetch failed for %s: %s", embed_url, exc)
+        return None
+
     async def fetch_media(self, url: str) -> MediaItem:
         resolved_url = await self._resolve_share_url(url)
         shortcode = extract_instagram_shortcode(resolved_url)
+        canonical_url = f"https://www.instagram.com/p/{shortcode}/" if shortcode else resolved_url
         is_post_url = "/p/" in resolved_url.lower()
 
         ytdlp_info: dict[str, Any] | None = None
@@ -464,8 +676,11 @@ class InstagramService:
             if not entries:
                 return self._build_media_from_ytdlp_info(resolved_url, ytdlp_info)
 
-            # Carousel detected on /p/ — try instaloader first so we don't miss photo slides!
+            # Carousel detected on /p/ — try embed & instaloader first so we don't miss photo slides!
             if shortcode and is_post_url:
+                embed_media = await self._fetch_via_embed(shortcode, canonical_url)
+                if embed_media is not None:
+                    return embed_media
                 try:
                     return await asyncio.to_thread(
                         self._fetch_instaloader_sync, resolved_url, shortcode
@@ -478,7 +693,14 @@ class InstagramService:
                     )
             return self._build_media_from_ytdlp_info(resolved_url, ytdlp_info)
 
-        # yt-dlp failed (e.g., photo-only post, carousel, or temporary error) -> try instaloader
+        # Zero-cookie Layer 2: public Instagram /embed/captioned/ page
+        if shortcode:
+            embed_media = await self._fetch_via_embed(shortcode, canonical_url)
+            if embed_media is not None:
+                logger.info("Instagram embed fallback succeeded for %s", shortcode)
+                return embed_media
+
+        # Zero-cookie Layer 3: instaloader (photo posts & mixed carousels)
         if shortcode:
             try:
                 return await asyncio.to_thread(
@@ -634,7 +856,7 @@ class InstagramService:
         prefer_hd: bool = True,
     ) -> DownloadedVideo:
         async with self._download_semaphore:
-            if media.provider == "instaloader" and media.hd_video_url:
+            if media.provider in {"instaloader", "ig_embed"} and media.hd_video_url:
                 video_path = dest_dir / f"ig_{uuid.uuid4().hex}.mp4"
                 size_bytes = await self._stream_download_file(
                     media.hd_video_url,
@@ -659,11 +881,35 @@ class InstagramService:
                     dest_dir,
                     prefer_hd=prefer_hd,
                 )
-            except (FileTooLargeError, MediaUnavailableError, MediaAuthRequiredError, MediaDownloadError):
+            except (FileTooLargeError, MediaUnavailableError):
                 raise
-            except yt_dlp.utils.DownloadError as exc:
-                raise _classify_instagram_error(exc) from exc
             except Exception as exc:
+                shortcode = media.video_id or extract_instagram_shortcode(media.source_url)
+                if shortcode:
+                    embed_media = await self._fetch_via_embed(shortcode, media.source_url)
+                    if embed_media and embed_media.hd_video_url:
+                        video_path = dest_dir / f"ig_{uuid.uuid4().hex}.mp4"
+                        size_bytes = await self._stream_download_file(
+                            embed_media.hd_video_url,
+                            video_path,
+                            max_bytes=self.max_telegram_file_bytes,
+                            media=embed_media,
+                        )
+                        thumb_path = await self._download_thumbnail(
+                            embed_media.cover_url or media.cover_url, dest_dir
+                        )
+                        return DownloadedVideo(
+                            file_path=video_path,
+                            media=media,
+                            is_hd=True,
+                            size_bytes=size_bytes,
+                            thumbnail_path=thumb_path,
+                            quality_label="HD",
+                        )
+                if isinstance(exc, (MediaAuthRequiredError, MediaDownloadError)):
+                    raise
+                if isinstance(exc, yt_dlp.utils.DownloadError):
+                    raise _classify_instagram_error(exc) from exc
                 raise MediaDownloadError(
                     "Не удалось скачать видео из Instagram. Попробуйте чуть позже."
                 ) from exc
@@ -823,6 +1069,27 @@ class InstagramService:
             size_bytes=size_bytes,
         )
 
+    def _extract_mp3_with_ffmpeg_sync(self, video_path: Path, mp3_path: Path) -> None:
+        if not self._ffmpeg_location:
+            raise MediaDownloadError("FFmpeg недоступен для извлечения MP3.")
+        cmd = [
+            self._ffmpeg_location,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            str(mp3_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        if proc.returncode != 0 or not mp3_path.exists():
+            raise MediaDownloadError(f"FFmpeg MP3 error: {proc.stderr.strip()[:200]}")
+
     async def download_audio(
         self,
         source_url: str,
@@ -840,11 +1107,46 @@ class InstagramService:
                     title=title,
                     performer=performer,
                 )
-            except (FileTooLargeError, MediaUnavailableError, MediaAuthRequiredError, MediaDownloadError):
+            except (FileTooLargeError, MediaUnavailableError):
                 raise
-            except yt_dlp.utils.DownloadError as exc:
-                raise _classify_instagram_error(exc) from exc
             except Exception as exc:
+                # Zero-cookie fallback: download Reel video via embed + extract MP3 locally with ffmpeg
+                shortcode = extract_instagram_shortcode(source_url)
+                if shortcode and self.has_ffmpeg:
+                    embed_media = await self._fetch_via_embed(shortcode, source_url)
+                    if embed_media and embed_media.hd_video_url:
+                        safe_title = (title or embed_media.music_title or "Instagram Audio").strip()
+                        safe_performer = (performer or embed_media.music_author or "Instagram").strip()
+                        tmp_mp4 = dest_dir / f"ig_aud_src_{uuid.uuid4().hex}.mp4"
+                        out_mp3 = dest_dir / f"{_sanitize_filename(safe_title)}_{uuid.uuid4().hex[:6]}.mp3"
+                        try:
+                            await self._stream_url_to_mp4(embed_media.hd_video_url, tmp_mp4)
+                            await asyncio.to_thread(
+                                self._extract_mp3_with_ffmpeg_sync, tmp_mp4, out_mp3
+                            )
+                            size_bytes = out_mp3.stat().st_size
+                            if size_bytes <= self.max_telegram_file_bytes:
+                                return DownloadedAudio(
+                                    file_path=out_mp3,
+                                    title=safe_title[:64],
+                                    performer=safe_performer[:64],
+                                    size_bytes=size_bytes,
+                                )
+                        except Exception as fb_exc:
+                            logger.warning("Instagram embed->ffmpeg MP3 fallback failed: %s", fb_exc)
+                            out_mp3.unlink(missing_ok=True)
+                        finally:
+                            tmp_mp4.unlink(missing_ok=True)
+
+                if isinstance(exc, (MediaAuthRequiredError, MediaDownloadError)):
+                    raise
+                if isinstance(exc, yt_dlp.utils.DownloadError):
+                    raise _classify_instagram_error(exc) from exc
                 raise MediaDownloadError(
                     "Не удалось извлечь аудио из Instagram. Попробуйте чуть позже."
                 ) from exc
+
+    async def _stream_url_to_mp4(self, url: str, dest_path: Path) -> int:
+        return await self._stream_download_file(
+            url, dest_path, max_bytes=self.max_telegram_file_bytes
+        )

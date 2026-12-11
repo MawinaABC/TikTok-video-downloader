@@ -1,9 +1,10 @@
 services:
   - type: web
     name: tiktok-video-downloader-bot
-    runtime: docker
-    dockerfilePath: ./Dockerfile
+    runtime: python
     plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python -m app.main
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -17,5 +18,7 @@ services:
         value: "600"
       - key: MAX_CONCURRENT_DOWNLOADS
         value: "2"
+      - key: PYTHON_VERSION
+        value: 3.11.11
       - key: LOG_LEVEL
         value: INFO

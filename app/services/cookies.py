@@ -91,12 +91,27 @@ def resolve_ffmpeg_location(configured: str | None = None) -> str | None:
 
 
 def detect_js_runtimes() -> dict[str, dict[str, str]] | None:
-    """Return yt-dlp js_runtimes config for installed Deno / Node binaries."""
+    """Return yt-dlp js_runtimes config for bundled PyPI Deno, system Deno, or Node."""
     runtimes: dict[str, dict[str, str]] = {}
-    deno_path = shutil.which("deno")
+
+    deno_path: str | None = None
+    try:
+        import deno  # type: ignore[import-not-found]
+
+        bundled = deno.find_deno_bin()
+        if bundled and Path(bundled).is_file():
+            deno_path = str(bundled)
+    except Exception:
+        pass
+
+    if not deno_path:
+        deno_path = shutil.which("deno")
+
     if deno_path:
         runtimes["deno"] = {"path": deno_path}
+
     node_path = shutil.which("node")
     if node_path:
         runtimes["node"] = {"path": node_path}
+
     return runtimes or None

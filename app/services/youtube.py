@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +42,32 @@ USER_AGENT = (
 
 MAX_THUMB_BYTES = 200 * 1024
 CHUNK_SIZE = 64 * 1024
+MIN_MEDIA_BYTES = 1024
 CONTAINER_OVERHEAD_RATIO = 1.05
+
+# Player-client cascade for unauthenticated datacenter requests (no manual cookies needed):
+# 1) Default yt-dlp 2026 clients + bundled Deno EJS (most reliable, avoids 403)
+# 2) TV + mobile web (bypasses web bot walls on datacenter IPs)
+# 3) Android VR + TV
+_YTDLP_CLIENT_PROFILES: tuple[list[str] | None, ...] = (
+    None,
+    ["tv", "mweb"],
+    ["android_vr", "tv"],
+)
+
+_PIPED_MIRRORS: tuple[str, ...] = (
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.darkness.services",
+)
+
+_INVIDIOUS_REGISTRY_URL = "https://api.invidious.io/instances.json?sort_by=health"
+_DEFAULT_INVIDIOUS_MIRRORS: tuple[str, ...] = (
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+)
 
 
 def _safe_int(value: Any) -> int | None:
@@ -86,6 +113,16 @@ def _is_aac(fmt: dict[str, Any]) -> bool:
     return "mp4a" in acodec or "aac" in acodec or ext == "m4a"
 
 
+def _parse_height(value: Any) -> int | None:
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        m = re.search(r"(\d{3,4})p", value.lower())
+        if m:
+            return int(m.group(1))
+    return _safe_int(value)
+
+
 @dataclass(frozen=True)
 class SelectedYouTubeFormat:
     format_selector: str
@@ -117,11 +154,6 @@ def select_youtube_format(
         fmt_id = fmt.get("format_id")
         if not fmt_id:
             continue
-        proto = str(fmt.get("protocol") or "").lower()
-        if "m3u8" in proto or "dash" in proto and not fmt.get("url"):
-            # Skip unplayable manifest-only stubs when direct HTTP streams exist
-            pass
-
         vcodec = str(fmt.get("vcodec") or "none").lower()
         acodec = str(fmt.get("acodec") or "none").lower()
         ext = str(fmt.get("ext") or "").lower()
@@ -146,23 +178,21 @@ def select_youtube_format(
         aac_audios = [a for a in audio_only if _is_aac(a)]
         audio_pool = aac_audios if aac_audios else audio_only
 
-        # Prefer modest bitrate AAC (<= 160 kbps) to leave maximum budget for video quality
         def audio_sort_key(a: dict[str, Any]) -> tuple[int, float]:
             abr = float(a.get("abr") or a.get("tbr") or 0.0)
             within_sweet_spot = 1 if 48 <= abr <= 160 else 0
             return (within_sweet_spot, -abs(abr - 128.0))
 
-        # Keep both preferred and smallest audio candidates
         preferred_audio = max(audio_pool, key=audio_sort_key)
         smallest_audio = min(
             audio_pool,
-            key=lambda a: _estimate_format_bytes(a, duration) or int(float(a.get("abr") or a.get("tbr") or 128) * 1000),
+            key=lambda a: _estimate_format_bytes(a, duration)
+            or int(float(a.get("abr") or a.get("tbr") or 128) * 1000),
         )
         audio_choices = [preferred_audio]
         if smallest_audio.get("format_id") != preferred_audio.get("format_id"):
             audio_choices.append(smallest_audio)
 
-        # Rank video candidates: highest height <= target, preferring H.264 MP4
         eligible_videos = [
             v for v in video_only if (_safe_int(v.get("height")) or 0) <= max_height_target
         ]
@@ -198,7 +228,9 @@ def select_youtube_format(
                     est_total = None
 
                 is_hd = vid_height >= 720
-                used_fallback = bool(prefer_hd and highest_available_hd and not is_hd and any_known_oversized)
+                used_fallback = bool(
+                    prefer_hd and highest_available_hd and not is_hd and any_known_oversized
+                )
                 return SelectedYouTubeFormat(
                     format_selector=f"{vid['format_id']}+{aud['format_id']}",
                     height=vid_height or None,
@@ -238,7 +270,6 @@ def select_youtube_format(
     if any_known_oversized:
         return None
 
-    # No format metadata had sizes (rare); let yt-dlp enforce max_filesize safely
     fallback_sel = (
         f"bestvideo[ext=mp4][vcodec^=avc1][height<={max_height_target}]+bestaudio[ext=m4a]/"
         f"best[ext=mp4][height<={max_height_target}]/best[ext=mp4]/best"
@@ -297,7 +328,7 @@ def _classify_ytdlp_error(exc: Exception) -> Exception:
 
 
 class YouTubeService:
-    """Downloads YouTube videos, Shorts, and MP3 audio via yt-dlp + FFmpeg."""
+    """Downloads YouTube videos, Shorts, and MP3 audio with automatic zero-cookie fallbacks."""
 
     def __init__(
         self,
@@ -321,6 +352,7 @@ class YouTubeService:
 
         self._session: aiohttp.ClientSession | None = None
         self._download_semaphore = semaphore or asyncio.Semaphore(max_concurrent_downloads)
+        self._invidious_cache: tuple[float, list[str]] = (0.0, [])
 
     @property
     def has_ffmpeg(self) -> bool:
@@ -340,7 +372,12 @@ class YouTubeService:
             await self._session.close()
         self._session = None
 
-    def _base_ydl_opts(self, cookie_path: Path | None) -> dict[str, Any]:
+    def _base_ydl_opts(
+        self,
+        cookie_path: Path | None,
+        *,
+        player_clients: list[str] | None = None,
+    ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -357,17 +394,277 @@ class YouTubeService:
             opts["proxy"] = self.proxy_url
         if cookie_path is not None:
             opts["cookiefile"] = str(cookie_path)
+        if player_clients:
+            opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
         return opts
 
-    def _extract_info_sync(self, url: str) -> dict[str, Any]:
+    def _extract_info_sync(
+        self,
+        url: str,
+        *,
+        player_clients: list[str] | None = None,
+    ) -> dict[str, Any]:
         with temporary_cookiefile(self.cookies_raw) as cookie_path:
-            opts = self._base_ydl_opts(cookie_path)
+            opts = self._base_ydl_opts(cookie_path, player_clients=player_clients)
             opts["skip_download"] = True
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 if not isinstance(info, dict):
                     raise MediaUnavailableError("Не удалось распознать видео YouTube по этой ссылке.")
                 return info
+
+    def _extract_info_with_cascade_sync(
+        self, url: str
+    ) -> tuple[dict[str, Any], list[str] | None]:
+        profiles: tuple[list[str] | None, ...] = (
+            (None,) if self.cookies_raw else _YTDLP_CLIENT_PROFILES
+        )
+        last_exc: Exception | None = None
+
+        for clients in profiles:
+            try:
+                info = self._extract_info_sync(url, player_clients=clients)
+                if info.get("formats") or info.get("url") or info.get("is_live"):
+                    return info, clients
+            except MediaUnavailableError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                classified = _classify_ytdlp_error(exc)
+                if isinstance(classified, MediaUnavailableError):
+                    raise classified from exc
+                logger.info(
+                    "YouTube yt-dlp profile %s failed for %s: %s",
+                    clients or "default",
+                    url,
+                    exc,
+                )
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def _get_invidious_mirrors(self) -> list[str]:
+        now = time.monotonic()
+        cached_at, cached = self._invidious_cache
+        if cached and now - cached_at < 1800:
+            return cached
+
+        mirrors: list[str] = []
+        try:
+            session = await self._get_session()
+            timeout = aiohttp.ClientTimeout(total=8)
+            async with session.get(_INVIDIOUS_REGISTRY_URL, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, list):
+                        for item in data:
+                            if not isinstance(item, list) or len(item) < 2:
+                                continue
+                            meta = item[1]
+                            if not isinstance(meta, dict):
+                                continue
+                            if meta.get("type") == "https" and meta.get("api") and meta.get("uri"):
+                                uri = str(meta["uri"]).rstrip("/")
+                                if uri.startswith("https://"):
+                                    mirrors.append(uri)
+                                if len(mirrors) >= 5:
+                                    break
+        except Exception as exc:
+            logger.debug("Could not refresh Invidious instance list: %s", exc)
+
+        for fallback in _DEFAULT_INVIDIOUS_MIRRORS:
+            if fallback not in mirrors:
+                mirrors.append(fallback)
+
+        self._invidious_cache = (now, mirrors)
+        return mirrors
+
+    async def _fetch_via_piped(self, video_id: str, canonical_url: str) -> MediaItem | None:
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=5)
+
+        for base in _PIPED_MIRRORS[:3]:
+            try:
+                async with session.get(f"{base}/streams/{video_id}", timeout=timeout) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json(content_type=None)
+                    if not isinstance(data, dict) or data.get("error"):
+                        continue
+                    if data.get("livestream"):
+                        raise MediaUnavailableError(
+                            "Прямые эфиры YouTube нельзя скачать до их завершения."
+                        )
+
+                    formats: list[dict[str, Any]] = []
+                    for idx, st in enumerate(data.get("videoStreams") or []):
+                        if not isinstance(st, dict) or not st.get("url"):
+                            continue
+                        mime = str(st.get("mimeType") or "").lower()
+                        ext = "mp4" if "mp4" in mime else ("webm" if "webm" in mime else "")
+                        vcodec = str(st.get("codec") or ("avc1" if ext == "mp4" else "vp9"))
+                        video_only = bool(st.get("videoOnly", True))
+                        formats.append(
+                            {
+                                "format_id": f"piped_v_{idx}",
+                                "url": st["url"],
+                                "ext": ext or "mp4",
+                                "vcodec": vcodec,
+                                "acodec": "none" if video_only else "mp4a.40.2",
+                                "height": _parse_height(st.get("quality")),
+                                "tbr": (float(st.get("bitrate") or 0) / 1000.0) or None,
+                                "filesize": _safe_int(st.get("contentLength")),
+                            }
+                        )
+                    for idx, st in enumerate(data.get("audioStreams") or []):
+                        if not isinstance(st, dict) or not st.get("url"):
+                            continue
+                        mime = str(st.get("mimeType") or "").lower()
+                        ext = "m4a" if ("mp4" in mime or "m4a" in mime) else "webm"
+                        formats.append(
+                            {
+                                "format_id": f"piped_a_{idx}",
+                                "url": st["url"],
+                                "ext": ext,
+                                "vcodec": "none",
+                                "acodec": str(st.get("codec") or ("mp4a.40.2" if ext == "m4a" else "opus")),
+                                "abr": (float(st.get("bitrate") or 0) / 1000.0) or None,
+                                "filesize": _safe_int(st.get("contentLength")),
+                            }
+                        )
+                    if not formats:
+                        continue
+
+                    title = str(data.get("title") or "").strip()
+                    uploader = str(data.get("uploader") or "").strip() or None
+                    media = MediaItem(
+                        source_url=canonical_url,
+                        media_type=MediaType.VIDEO,
+                        platform=Platform.YOUTUBE,
+                        video_id=video_id,
+                        title=title,
+                        author=MediaAuthor(nickname=uploader, fallback_name="YouTube"),
+                        duration=_safe_int(data.get("duration")),
+                        supports_audio_extraction=True,
+                        music_title=title[:64] if title else "YouTube Audio",
+                        music_author=uploader or "YouTube",
+                        cover_url=data.get("thumbnailUrl"),
+                        play_count=_safe_int(data.get("views")),
+                        like_count=_safe_int(data.get("likes")),
+                        provider="public_mirror",
+                    )
+                    media._yt_formats = formats  # type: ignore[attr-defined]
+                    return media
+            except MediaUnavailableError:
+                raise
+            except Exception as exc:
+                logger.debug("Piped mirror %s failed for %s: %s", base, video_id, exc)
+        return None
+
+    async def _fetch_via_invidious(self, video_id: str, canonical_url: str) -> MediaItem | None:
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=5)
+        mirrors = await self._get_invidious_mirrors()
+
+        for base in mirrors[:3]:
+            try:
+                async with session.get(
+                    f"{base}/api/v1/videos/{video_id}",
+                    timeout=timeout,
+                ) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json(content_type=None)
+                    if not isinstance(data, dict) or data.get("error"):
+                        continue
+                    if data.get("liveNow") or data.get("isUpcoming"):
+                        raise MediaUnavailableError(
+                            "Прямые эфиры и запланированные трансляции YouTube нельзя скачать до их завершения."
+                        )
+
+                    formats: list[dict[str, Any]] = []
+                    for idx, st in enumerate(data.get("formatStreams") or []):
+                        if not isinstance(st, dict) or not st.get("url"):
+                            continue
+                        ftype = str(st.get("type") or "").lower()
+                        formats.append(
+                            {
+                                "format_id": f"inv_p_{idx}",
+                                "url": st["url"],
+                                "ext": "mp4" if "mp4" in ftype else "webm",
+                                "vcodec": "avc1" if "avc" in ftype or "mp4" in ftype else "vp9",
+                                "acodec": "mp4a.40.2",
+                                "height": _parse_height(st.get("qualityLabel") or st.get("quality")),
+                                "tbr": (float(st.get("bitrate") or 0) / 1000.0) or None,
+                                "filesize": _safe_int(st.get("clen")),
+                            }
+                        )
+                    for idx, st in enumerate(data.get("adaptiveFormats") or []):
+                        if not isinstance(st, dict) or not st.get("url"):
+                            continue
+                        ftype = str(st.get("type") or "").lower()
+                        if ftype.startswith("video/"):
+                            formats.append(
+                                {
+                                    "format_id": f"inv_v_{idx}",
+                                    "url": st["url"],
+                                    "ext": "mp4" if "mp4" in ftype else "webm",
+                                    "vcodec": "avc1" if "avc" in ftype else "vp9",
+                                    "acodec": "none",
+                                    "height": _parse_height(st.get("qualityLabel") or st.get("resolution")),
+                                    "tbr": (float(st.get("bitrate") or 0) / 1000.0) or None,
+                                    "filesize": _safe_int(st.get("clen")),
+                                }
+                            )
+                        elif ftype.startswith("audio/"):
+                            formats.append(
+                                {
+                                    "format_id": f"inv_a_{idx}",
+                                    "url": st["url"],
+                                    "ext": "m4a" if "mp4" in ftype else "webm",
+                                    "vcodec": "none",
+                                    "acodec": "mp4a.40.2" if "mp4" in ftype else "opus",
+                                    "abr": (float(st.get("bitrate") or 0) / 1000.0) or None,
+                                    "filesize": _safe_int(st.get("clen")),
+                                }
+                            )
+
+                    if not formats:
+                        continue
+
+                    title = str(data.get("title") or "").strip()
+                    author_name = str(data.get("author") or "").strip() or None
+                    thumbs = data.get("videoThumbnails") or []
+                    cover = thumbs[0].get("url") if thumbs and isinstance(thumbs[0], dict) else None
+                    media = MediaItem(
+                        source_url=canonical_url,
+                        media_type=MediaType.VIDEO,
+                        platform=Platform.YOUTUBE,
+                        video_id=video_id,
+                        title=title,
+                        author=MediaAuthor(nickname=author_name, fallback_name="YouTube"),
+                        duration=_safe_int(data.get("lengthSeconds")),
+                        supports_audio_extraction=True,
+                        music_title=title[:64] if title else "YouTube Audio",
+                        music_author=author_name or "YouTube",
+                        cover_url=cover,
+                        play_count=_safe_int(data.get("viewCount")),
+                        like_count=_safe_int(data.get("likeCount")),
+                        provider="public_mirror",
+                    )
+                    media._yt_formats = formats  # type: ignore[attr-defined]
+                    return media
+            except MediaUnavailableError:
+                raise
+            except Exception as exc:
+                logger.debug("Invidious mirror %s failed for %s: %s", base, video_id, exc)
+        return None
+
+    async def _fetch_via_public_mirrors(self, video_id: str, canonical_url: str) -> MediaItem | None:
+        media = await self._fetch_via_piped(video_id, canonical_url)
+        if media is not None:
+            return media
+        return await self._fetch_via_invidious(video_id, canonical_url)
 
     async def fetch_media_by_id(self, video_id: str) -> MediaItem:
         clean_id = video_id.strip()
@@ -376,97 +673,156 @@ class YouTubeService:
         return await self.fetch_media(f"https://www.youtube.com/watch?v={clean_id}")
 
     async def fetch_media(self, url: str) -> MediaItem:
-        try:
-            info = await asyncio.to_thread(self._extract_info_sync, url)
-        except (MediaUnavailableError, MediaAuthRequiredError, MediaDownloadError):
-            raise
-        except yt_dlp.utils.DownloadError as exc:
-            raise _classify_ytdlp_error(exc) from exc
-        except Exception as exc:
-            raise MediaDownloadError(
-                "Не удалось получить данные видео YouTube. Попробуйте чуть позже."
-            ) from exc
+        video_id_hint = extract_youtube_video_id(url)
+        canonical_hint = (
+            f"https://www.youtube.com/watch?v={video_id_hint}" if video_id_hint else url
+        )
 
-        if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
-            raise MediaUnavailableError(
-                "Прямые эфиры и запланированные трансляции YouTube нельзя скачать до их завершения."
+        ytdlp_error: Exception | None = None
+        try:
+            info, winning_clients = await asyncio.to_thread(
+                self._extract_info_with_cascade_sync, url
+            )
+            if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
+                raise MediaUnavailableError(
+                    "Прямые эфиры и запланированные трансляции YouTube нельзя скачать до их завершения."
+                )
+
+            video_id = str(info.get("id") or "") or video_id_hint
+            channel = (info.get("channel") or info.get("uploader") or "").strip() or None
+            uploader_id = str(info.get("uploader_id") or "").lstrip("@").strip() or None
+            title = (info.get("title") or "").strip()
+            duration = _safe_int(info.get("duration"))
+            canonical_url = info.get("webpage_url") or (
+                f"https://www.youtube.com/watch?v={video_id}" if video_id else url
             )
 
-        video_id = str(info.get("id") or "") or extract_youtube_video_id(url)
-        channel = (info.get("channel") or info.get("uploader") or "").strip() or None
-        uploader_id = str(info.get("uploader_id") or "").lstrip("@").strip() or None
+            media = MediaItem(
+                source_url=canonical_url,
+                media_type=MediaType.VIDEO,
+                platform=Platform.YOUTUBE,
+                video_id=video_id,
+                title=title,
+                author=MediaAuthor(
+                    unique_id=uploader_id,
+                    nickname=channel,
+                    fallback_name="YouTube",
+                ),
+                duration=duration,
+                supports_audio_extraction=True,
+                music_title=title[:64] if title else "YouTube Audio",
+                music_author=channel or uploader_id or "YouTube",
+                cover_url=info.get("thumbnail"),
+                play_count=_safe_int(info.get("view_count")),
+                like_count=_safe_int(info.get("like_count")),
+                width=_safe_int(info.get("width")),
+                height=_safe_int(info.get("height")),
+                provider="yt-dlp",
+            )
+            media._yt_formats = info.get("formats") or []  # type: ignore[attr-defined]
+            media._yt_client_profile = winning_clients  # type: ignore[attr-defined]
+            return media
+        except MediaUnavailableError:
+            raise
+        except Exception as exc:
+            ytdlp_error = exc
+            logger.warning("YouTube yt-dlp cascade failed for %s: %s", url, exc)
 
-        title = (info.get("title") or "").strip()
-        duration = _safe_int(info.get("duration"))
-        canonical_url = info.get("webpage_url") or (
-            f"https://www.youtube.com/watch?v={video_id}" if video_id else url
-        )
+        # Zero-cookie automatic fallback: query public Piped / Invidious mirrors
+        if video_id_hint:
+            mirror_media = await self._fetch_via_public_mirrors(video_id_hint, canonical_hint)
+            if mirror_media is not None:
+                logger.info("YouTube mirror fallback succeeded for %s", video_id_hint)
+                return mirror_media
 
-        media = MediaItem(
-            source_url=canonical_url,
-            media_type=MediaType.VIDEO,
-            platform=Platform.YOUTUBE,
-            video_id=video_id,
-            title=title,
-            author=MediaAuthor(
-                unique_id=uploader_id,
-                nickname=channel,
-                fallback_name="YouTube",
-            ),
-            duration=duration,
-            supports_audio_extraction=True,
-            music_title=title[:64] if title else "YouTube Audio",
-            music_author=channel or uploader_id or "YouTube",
-            cover_url=info.get("thumbnail"),
-            play_count=_safe_int(info.get("view_count")),
-            like_count=_safe_int(info.get("like_count")),
-            width=_safe_int(info.get("width")),
-            height=_safe_int(info.get("height")),
-            provider="yt-dlp",
-        )
-        # Attach extracted formats metadata on instance to avoid a redundant round-trip during download
-        media._yt_formats = info.get("formats") or []  # type: ignore[attr-defined]
-        return media
+        if isinstance(ytdlp_error, (MediaAuthRequiredError, MediaDownloadError)):
+            raise ytdlp_error
+        if isinstance(ytdlp_error, yt_dlp.utils.DownloadError):
+            raise _classify_ytdlp_error(ytdlp_error) from ytdlp_error
+        raise MediaDownloadError(
+            "Не удалось получить данные видео YouTube. Попробуйте чуть позже."
+        ) from ytdlp_error
+
+    async def _stream_url_to_file(
+        self,
+        url: str,
+        dest_path: Path,
+        *,
+        max_bytes: int,
+        timeout_seconds: int | None = None,
+        media: MediaItem | None = None,
+    ) -> int:
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds or self.download_timeout_seconds)
+        written = 0
+        try:
+            async with session.get(url, timeout=timeout, allow_redirects=True) as resp:
+                if resp.status not in (200, 206):
+                    raise MediaDownloadError(f"Ошибка загрузки потока (HTTP {resp.status}).")
+                clen = _safe_int(resp.headers.get("Content-Length"))
+                if clen is not None and clen > max_bytes:
+                    raise FileTooLargeError(
+                        "Видео YouTube превышает лимит Telegram (50 МБ).",
+                        direct_url=media.source_url if media else url,
+                        size_bytes=clen,
+                        media=media,
+                        can_fallback_audio=True,
+                    )
+                with dest_path.open("wb") as fh:
+                    async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise FileTooLargeError(
+                                "Видео YouTube превышает лимит Telegram (50 МБ).",
+                                direct_url=media.source_url if media else url,
+                                size_bytes=written,
+                                media=media,
+                                can_fallback_audio=True,
+                            )
+                        fh.write(chunk)
+        except Exception:
+            dest_path.unlink(missing_ok=True)
+            raise
+
+        if written < MIN_MEDIA_BYTES:
+            dest_path.unlink(missing_ok=True)
+            raise MediaDownloadError("Скачанный файл оказался пустым.")
+        return written
+
+    def _run_ffmpeg_sync(self, args: list[str]) -> None:
+        if not self._ffmpeg_location:
+            raise MediaDownloadError("FFmpeg недоступен в текущем окружении.")
+        cmd = [self._ffmpeg_location, "-y", "-loglevel", "error", *args]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            raise MediaDownloadError(f"FFmpeg error: {proc.stderr.strip()[:200]}")
 
     async def _download_thumbnail(self, cover_url: str | None, dest_dir: Path) -> Path | None:
         if not cover_url:
             return None
         thumb_path = dest_dir / f"yt_thumb_{uuid.uuid4().hex}.jpg"
         try:
-            session = await self._get_session()
-            timeout = aiohttp.ClientTimeout(total=10)
-            written = 0
-            async with session.get(cover_url, timeout=timeout, allow_redirects=True) as resp:
-                if resp.status != 200:
-                    return None
-                with thumb_path.open("wb") as fh:
-                    async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
-                        if not chunk:
-                            continue
-                        written += len(chunk)
-                        if written > MAX_THUMB_BYTES:
-                            thumb_path.unlink(missing_ok=True)
-                            return None
-                        fh.write(chunk)
-            return thumb_path if written >= 512 else None
+            await self._stream_url_to_file(
+                cover_url,
+                thumb_path,
+                max_bytes=MAX_THUMB_BYTES,
+                timeout_seconds=10,
+            )
+            return thumb_path
         except Exception:
             thumb_path.unlink(missing_ok=True)
             return None
 
-    def _download_video_sync(
+    async def _download_video_via_mirror(
         self,
         media: MediaItem,
         dest_dir: Path,
         *,
         prefer_hd: bool,
-    ) -> tuple[Path, SelectedYouTubeFormat, dict[str, Any]]:
+    ) -> DownloadedVideo:
         formats: list[dict[str, Any]] = getattr(media, "_yt_formats", None) or []
-        if not formats:
-            info = self._extract_info_sync(media.source_url)
-            formats = info.get("formats") or []
-            if media.duration is None:
-                media.duration = _safe_int(info.get("duration"))
-
         selected = select_youtube_format(
             formats,
             duration=media.duration,
@@ -482,49 +838,42 @@ class YouTubeService:
                 can_fallback_audio=True,
             )
 
-        file_stem = f"yt_{uuid.uuid4().hex}"
-        outtmpl = str(dest_dir / f"{file_stem}.%(ext)s")
+        by_id = {str(f["format_id"]): f for f in formats if f.get("format_id")}
+        out_path = dest_dir / f"yt_mirror_{uuid.uuid4().hex}.mp4"
 
-        with temporary_cookiefile(self.cookies_raw) as cookie_path:
-            opts = self._base_ydl_opts(cookie_path)
-            opts.update(
-                {
-                    "format": selected.format_selector,
-                    "outtmpl": outtmpl,
-                    "max_filesize": self.max_telegram_file_bytes,
-                }
-            )
-            if self.has_ffmpeg:
-                opts["merge_output_format"] = "mp4"
-
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                dl_info = ydl.extract_info(media.source_url, download=True)
-                prepared = Path(ydl.prepare_filename(dl_info))
-
-        file_path = prepared
-        if not file_path.exists():
-            # After merge_output_format="mp4", extension becomes .mp4
-            mp4_candidate = prepared.with_suffix(".mp4")
-            if mp4_candidate.exists():
-                file_path = mp4_candidate
-            else:
-                matches = sorted(
-                    (p for p in dest_dir.glob(f"{file_stem}.*") if p.suffix.lower() not in {".part", ".ytdl"}),
-                    key=lambda p: p.stat().st_size,
-                    reverse=True,
+        if "+" in selected.format_selector:
+            vid_id, aud_id = selected.format_selector.split("+", 1)
+            vid_fmt = by_id.get(vid_id)
+            aud_fmt = by_id.get(aud_id)
+            if not vid_fmt or not aud_fmt or not vid_fmt.get("url") or not aud_fmt.get("url"):
+                raise MediaDownloadError("Не удалось получить URL потоков YouTube.")
+            v_tmp = dest_dir / f"v_{uuid.uuid4().hex}.mp4"
+            a_tmp = dest_dir / f"a_{uuid.uuid4().hex}.m4a"
+            try:
+                await self._stream_url_to_file(
+                    vid_fmt["url"], v_tmp, max_bytes=self.max_telegram_file_bytes, media=media
                 )
-                if not matches:
-                    raise FileTooLargeError(
-                        "Видео YouTube превышает лимит Telegram (50 МБ).",
-                        direct_url=media.source_url,
-                        media=media,
-                        can_fallback_audio=True,
-                    )
-                file_path = matches[0]
+                await self._stream_url_to_file(
+                    aud_fmt["url"], a_tmp, max_bytes=self.max_telegram_file_bytes, media=media
+                )
+                await asyncio.to_thread(
+                    self._run_ffmpeg_sync,
+                    ["-i", str(v_tmp), "-i", str(a_tmp), "-c", "copy", "-movflags", "+faststart", str(out_path)],
+                )
+            finally:
+                v_tmp.unlink(missing_ok=True)
+                a_tmp.unlink(missing_ok=True)
+        else:
+            prog_fmt = by_id.get(selected.format_selector)
+            if not prog_fmt or not prog_fmt.get("url"):
+                raise MediaDownloadError("Не удалось получить URL видеопотока YouTube.")
+            await self._stream_url_to_file(
+                prog_fmt["url"], out_path, max_bytes=self.max_telegram_file_bytes, media=media
+            )
 
-        size_bytes = file_path.stat().st_size
+        size_bytes = out_path.stat().st_size
         if size_bytes > self.max_telegram_file_bytes:
-            file_path.unlink(missing_ok=True)
+            out_path.unlink(missing_ok=True)
             raise FileTooLargeError(
                 "Видео YouTube превышает лимит Telegram (50 МБ).",
                 direct_url=media.source_url,
@@ -533,7 +882,134 @@ class YouTubeService:
                 can_fallback_audio=True,
             )
 
-        return file_path, selected, dl_info if isinstance(dl_info, dict) else {}
+        thumb_path = await self._download_thumbnail(media.cover_url, dest_dir)
+        quality_label = f"{selected.height}p" if selected.height else ("HD" if selected.is_hd else "SD")
+        return DownloadedVideo(
+            file_path=out_path,
+            media=media,
+            is_hd=selected.is_hd,
+            size_bytes=size_bytes,
+            thumbnail_path=thumb_path,
+            used_quality_fallback=selected.used_quality_fallback,
+            quality_label=quality_label,
+        )
+
+    def _download_video_sync(
+        self,
+        media: MediaItem,
+        dest_dir: Path,
+        *,
+        prefer_hd: bool,
+    ) -> tuple[Path, SelectedYouTubeFormat, dict[str, Any]]:
+        initial_formats: list[dict[str, Any]] = getattr(media, "_yt_formats", None) or []
+        initial_profile: list[str] | None = getattr(media, "_yt_client_profile", None)
+
+        profiles_to_try: list[tuple[list[str] | None, list[dict[str, Any]]]] = []
+        if initial_formats:
+            profiles_to_try.append((initial_profile, initial_formats))
+        for prof in ((None,) if self.cookies_raw else _YTDLP_CLIENT_PROFILES):
+            if not any(p == prof for p, _ in profiles_to_try):
+                profiles_to_try.append((prof, []))
+
+        last_exc: Exception | None = None
+
+        for client_profile, cached_formats in profiles_to_try:
+            try:
+                formats = cached_formats
+                if not formats:
+                    info = self._extract_info_sync(
+                        media.source_url, player_clients=client_profile
+                    )
+                    formats = info.get("formats") or []
+                    if media.duration is None:
+                        media.duration = _safe_int(info.get("duration"))
+
+                selected = select_youtube_format(
+                    formats,
+                    duration=media.duration,
+                    max_bytes=self.max_telegram_file_bytes,
+                    prefer_hd=prefer_hd,
+                    has_ffmpeg=self.has_ffmpeg,
+                )
+                if selected is None:
+                    raise FileTooLargeError(
+                        "Видео YouTube превышает лимит Telegram (50 МБ) даже в минимальном качестве.",
+                        direct_url=media.source_url,
+                        media=media,
+                        can_fallback_audio=True,
+                    )
+
+                file_stem = f"yt_{uuid.uuid4().hex}"
+                outtmpl = str(dest_dir / f"{file_stem}.%(ext)s")
+
+                with temporary_cookiefile(self.cookies_raw) as cookie_path:
+                    opts = self._base_ydl_opts(cookie_path, player_clients=client_profile)
+                    opts.update(
+                        {
+                            "format": selected.format_selector,
+                            "outtmpl": outtmpl,
+                            "max_filesize": self.max_telegram_file_bytes,
+                        }
+                    )
+                    if self.has_ffmpeg:
+                        opts["merge_output_format"] = "mp4"
+
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        dl_info = ydl.extract_info(media.source_url, download=True)
+                        prepared = Path(ydl.prepare_filename(dl_info))
+
+                file_path = prepared
+                if not file_path.exists():
+                    mp4_candidate = prepared.with_suffix(".mp4")
+                    if mp4_candidate.exists():
+                        file_path = mp4_candidate
+                    else:
+                        matches = sorted(
+                            (
+                                p
+                                for p in dest_dir.glob(f"{file_stem}.*")
+                                if p.suffix.lower() not in {".part", ".ytdl"}
+                            ),
+                            key=lambda p: p.stat().st_size,
+                            reverse=True,
+                        )
+                        if not matches:
+                            raise FileTooLargeError(
+                                "Видео YouTube превышает лимит Telegram (50 МБ).",
+                                direct_url=media.source_url,
+                                media=media,
+                                can_fallback_audio=True,
+                            )
+                        file_path = matches[0]
+
+                size_bytes = file_path.stat().st_size
+                if size_bytes > self.max_telegram_file_bytes:
+                    file_path.unlink(missing_ok=True)
+                    raise FileTooLargeError(
+                        "Видео YouTube превышает лимит Telegram (50 МБ).",
+                        direct_url=media.source_url,
+                        size_bytes=size_bytes,
+                        media=media,
+                        can_fallback_audio=True,
+                    )
+
+                return file_path, selected, dl_info if isinstance(dl_info, dict) else {}
+            except (FileTooLargeError, MediaUnavailableError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                classified = _classify_ytdlp_error(exc)
+                if isinstance(classified, MediaUnavailableError):
+                    raise classified from exc
+                logger.info(
+                    "YouTube download profile %s failed for %s: %s",
+                    client_profile or "default",
+                    media.source_url,
+                    exc,
+                )
+
+        assert last_exc is not None
+        raise last_exc
 
     async def download_video(
         self,
@@ -543,6 +1019,11 @@ class YouTubeService:
         prefer_hd: bool = True,
     ) -> DownloadedVideo:
         async with self._download_semaphore:
+            if media.provider == "public_mirror":
+                return await self._download_video_via_mirror(
+                    media, dest_dir, prefer_hd=prefer_hd
+                )
+
             try:
                 file_path, selected, dl_info = await asyncio.to_thread(
                     self._download_video_sync,
@@ -550,11 +1031,22 @@ class YouTubeService:
                     dest_dir,
                     prefer_hd=prefer_hd,
                 )
-            except (FileTooLargeError, MediaUnavailableError, MediaAuthRequiredError, MediaDownloadError):
+            except (FileTooLargeError, MediaUnavailableError):
                 raise
-            except yt_dlp.utils.DownloadError as exc:
-                raise _classify_ytdlp_error(exc) from exc
             except Exception as exc:
+                # If yt-dlp download failed mid-way, try public mirrors automatically
+                if media.video_id:
+                    mirror_media = await self._fetch_via_public_mirrors(
+                        media.video_id, media.source_url
+                    )
+                    if mirror_media is not None:
+                        return await self._download_video_via_mirror(
+                            mirror_media, dest_dir, prefer_hd=prefer_hd
+                        )
+                if isinstance(exc, (MediaAuthRequiredError, MediaDownloadError)):
+                    raise
+                if isinstance(exc, yt_dlp.utils.DownloadError):
+                    raise _classify_ytdlp_error(exc) from exc
                 raise MediaDownloadError(
                     "Не удалось скачать видео с YouTube. Попробуйте чуть позже."
                 ) from exc
@@ -589,26 +1081,44 @@ class YouTubeService:
         file_stem = f"{_sanitize_filename(safe_title)}_{uuid.uuid4().hex[:6]}"
         outtmpl = str(dest_dir / f"{file_stem}.%(ext)s")
 
-        with temporary_cookiefile(self.cookies_raw) as cookie_path:
-            opts = self._base_ydl_opts(cookie_path)
-            opts.update(
-                {
-                    "format": "bestaudio[ext=m4a]/bestaudio/best",
-                    "outtmpl": outtmpl,
-                    "max_filesize": self.max_telegram_file_bytes,
-                }
-            )
-            if self.has_ffmpeg:
-                opts["postprocessors"] = [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": "192",
-                    }
-                ]
+        profiles: tuple[list[str] | None, ...] = (
+            (None,) if self.cookies_raw else _YTDLP_CLIENT_PROFILES
+        )
+        last_exc: Exception | None = None
+        info: Any = None
 
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(source_url, download=True)
+        for clients in profiles:
+            try:
+                with temporary_cookiefile(self.cookies_raw) as cookie_path:
+                    opts = self._base_ydl_opts(cookie_path, player_clients=clients)
+                    opts.update(
+                        {
+                            "format": "bestaudio[ext=m4a]/bestaudio/best",
+                            "outtmpl": outtmpl,
+                            "max_filesize": self.max_telegram_file_bytes,
+                        }
+                    )
+                    if self.has_ffmpeg:
+                        opts["postprocessors"] = [
+                            {
+                                "key": "FFmpegExtractAudio",
+                                "preferredcodec": "mp3",
+                                "preferredquality": "192",
+                            }
+                        ]
+
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(source_url, download=True)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                classified = _classify_ytdlp_error(exc)
+                if isinstance(classified, MediaUnavailableError):
+                    raise classified from exc
+
+        if last_exc is not None:
+            raise last_exc
 
         if isinstance(info, dict):
             if not title and info.get("title"):
@@ -617,7 +1127,11 @@ class YouTubeService:
                 safe_performer = str(info.get("channel") or info.get("uploader")).strip()
 
         matches = sorted(
-            (p for p in dest_dir.glob(f"{file_stem}.*") if p.suffix.lower() not in {".part", ".ytdl"}),
+            (
+                p
+                for p in dest_dir.glob(f"{file_stem}.*")
+                if p.suffix.lower() not in {".part", ".ytdl"}
+            ),
             key=lambda p: p.stat().st_size,
             reverse=True,
         )
@@ -644,6 +1158,71 @@ class YouTubeService:
             size_bytes=size_bytes,
         )
 
+    async def _download_audio_via_mirror(
+        self,
+        video_id: str,
+        source_url: str,
+        dest_dir: Path,
+        *,
+        title: str | None,
+        performer: str | None,
+    ) -> DownloadedAudio | None:
+        mirror_media = await self._fetch_via_public_mirrors(video_id, source_url)
+        if mirror_media is None:
+            return None
+        formats: list[dict[str, Any]] = getattr(mirror_media, "_yt_formats", None) or []
+        audios = [
+            f
+            for f in formats
+            if f.get("url")
+            and str(f.get("vcodec") or "none").lower() == "none"
+            and str(f.get("acodec") or "none").lower() != "none"
+        ]
+        if not audios:
+            return None
+
+        audios.sort(
+            key=lambda a: (1 if _is_aac(a) else 0, float(a.get("abr") or 0.0)),
+            reverse=True,
+        )
+        chosen = audios[0]
+        safe_title = (title or mirror_media.music_title or "YouTube Audio").strip()
+        safe_performer = (performer or mirror_media.music_author or "YouTube").strip()
+        raw_path = dest_dir / f"{_sanitize_filename(safe_title)}_{uuid.uuid4().hex[:6]}.{chosen.get('ext') or 'm4a'}"
+
+        await self._stream_url_to_file(
+            chosen["url"], raw_path, max_bytes=self.max_telegram_file_bytes, media=mirror_media
+        )
+
+        final_path = raw_path
+        if self.has_ffmpeg:
+            mp3_path = raw_path.with_suffix(".mp3")
+            try:
+                await asyncio.to_thread(
+                    self._run_ffmpeg_sync,
+                    ["-i", str(raw_path), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", str(mp3_path)],
+                )
+                raw_path.unlink(missing_ok=True)
+                final_path = mp3_path
+            except Exception as exc:
+                logger.warning("FFmpeg MP3 transcode from mirror failed (%s); sending raw audio.", exc)
+
+        size_bytes = final_path.stat().st_size
+        if size_bytes > self.max_telegram_file_bytes:
+            final_path.unlink(missing_ok=True)
+            raise FileTooLargeError(
+                "Аудиофайл превышает ограничение Telegram (50 МБ).",
+                direct_url=source_url,
+                size_bytes=size_bytes,
+            )
+
+        return DownloadedAudio(
+            file_path=final_path,
+            title=safe_title[:64],
+            performer=safe_performer[:64],
+            size_bytes=size_bytes,
+        )
+
     async def download_audio(
         self,
         source_url: str,
@@ -661,11 +1240,20 @@ class YouTubeService:
                     title=title,
                     performer=performer,
                 )
-            except (FileTooLargeError, MediaUnavailableError, MediaAuthRequiredError, MediaDownloadError):
+            except (FileTooLargeError, MediaUnavailableError):
                 raise
-            except yt_dlp.utils.DownloadError as exc:
-                raise _classify_ytdlp_error(exc) from exc
             except Exception as exc:
+                video_id = extract_youtube_video_id(source_url)
+                if video_id:
+                    mirror_audio = await self._download_audio_via_mirror(
+                        video_id, source_url, dest_dir, title=title, performer=performer
+                    )
+                    if mirror_audio is not None:
+                        return mirror_audio
+                if isinstance(exc, (MediaAuthRequiredError, MediaDownloadError)):
+                    raise
+                if isinstance(exc, yt_dlp.utils.DownloadError):
+                    raise _classify_ytdlp_error(exc) from exc
                 raise MediaDownloadError(
                     "Не удалось извлечь аудиодорожку с YouTube. Попробуйте чуть позже."
                 ) from exc

@@ -2,9 +2,12 @@ from pathlib import Path
 
 import pytest
 
+from app.services.cookies import detect_js_runtimes, resolve_ffmpeg_location
 from app.services.models import (
     FileTooLargeError,
     MediaAuthRequiredError,
+    MediaItem,
+    MediaType,
     MediaUnavailableError,
     Platform,
 )
@@ -157,7 +160,7 @@ async def test_youtube_rejects_live_streams_and_raises_audio_fallback_on_oversiz
     monkeypatch.setattr(
         svc,
         "_extract_info_sync",
-        lambda _url: {"id": "dQw4w9WgXcQ", "title": "Live Stream", "is_live": True},
+        lambda _url, **_kw: {"id": "dQw4w9WgXcQ", "title": "Live Stream", "is_live": True},
     )
     with pytest.raises(MediaUnavailableError):
         await svc.fetch_media("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
@@ -165,7 +168,7 @@ async def test_youtube_rejects_live_streams_and_raises_audio_fallback_on_oversiz
     monkeypatch.setattr(
         svc,
         "_extract_info_sync",
-        lambda _url: {
+        lambda _url, **_kw: {
             "id": "dQw4w9WgXcQ",
             "title": "Very Long Video",
             "channel": "Demo",
@@ -201,3 +204,37 @@ def test_youtube_error_classification():
         _classify_ytdlp_error(RuntimeError("ERROR: Private video. Sign in if you've been granted access")),
         MediaUnavailableError,
     )
+
+
+def test_bundled_ffmpeg_and_deno_auto_detected():
+    assert resolve_ffmpeg_location() is not None
+    runtimes = detect_js_runtimes()
+    assert runtimes is not None
+    assert "deno" in runtimes
+
+
+@pytest.mark.asyncio
+async def test_youtube_falls_back_to_public_mirror_when_ytdlp_hits_bot_wall(monkeypatch):
+    svc = YouTubeService()
+
+    def bot_wall(_url: str, **_kw):
+        raise RuntimeError("ERROR: Sign in to confirm you're not a bot")
+
+    async def fake_mirror(video_id: str, canonical_url: str):
+        return MediaItem(
+            source_url=canonical_url,
+            media_type=MediaType.VIDEO,
+            platform=Platform.YOUTUBE,
+            video_id=video_id,
+            title="Mirror video",
+            provider="public_mirror",
+            supports_audio_extraction=True,
+        )
+
+    monkeypatch.setattr(svc, "_extract_info_sync", bot_wall)
+    monkeypatch.setattr(svc, "_fetch_via_public_mirrors", fake_mirror)
+
+    media = await svc.fetch_media("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert media.provider == "public_mirror"
+    assert media.video_id == "dQw4w9WgXcQ"
+    await svc.close()
